@@ -75,10 +75,11 @@ it anywhere and double-click Synchr.
 | System | Archive |
 |---|---|
 | ABIv11 distributions, x86_64 PC | `Synchr-<version>-aros-x86_64-abiv11-pc.zip` |
-| Mainline AROS x86_64 (ABIv1), a nightly from 2026-11-06 or later | `Synchr-<version>-aros-x86_64-abiv1-pc.zip` |
-| Raspberry Pi (AArch64, ABIv1) | `Synchr-<version>-aros-aarch64-abiv1-raspi.zip` |
+| Mainline AROS x86_64 (ABIv1), a nightly from 2026-11-24 or later | `Synchr-<version>-aros-x86_64-abiv1-pc.zip` |
+| Raspberry Pi (AArch64, ABIv1), a nightly from 2026-11-24 or later | `Synchr-<version>-aros-aarch64-abiv1-raspi.zip` |
 
-The archives are not interchangeable. Synchr needs a working network
+The archives are not interchangeable. On older mainline and Pi nightlies,
+use Synchr 0.2 revision 1. Synchr needs a working network
 connection on AROS.
 
 ## Good to know
