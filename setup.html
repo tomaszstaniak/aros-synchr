@@ -28,56 +28,37 @@
 
 <h2 id="connect">Part 1: connect the two computers</h2>
 <ol class="steps">
-<li><span class="on other">Other computer</span>
-<h3>Show its Device ID</h3>
-<p>On Syncthing's page, open <b>Actions</b> (top right) and choose <b>Show ID</b>. A long code appears, eight groups of seven letters and digits, like <code>MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD</code>. Leave it on the screen.</p></li>
-
 <li><span class="on aros">AROS</span>
 <h3>Start Synchr</h3>
-<p>Double-click Synchr. The first start can take up to a minute: Synchr makes this computer's own Device ID, shown at the top of the window.</p></li>
-
-<li><span class="on aros">AROS</span>
-<h3>Add the other computer</h3>
-<p>Click <b>Add device...</b> and fill in:</p>
-<ul>
-<li><b>Name</b>: one word you choose, for example <code>laptop</code>.</li>
-<li><b>Device ID</b>: the code from step 1. You can use uppercase or lowercase letters and leave out the dashes. If you mistype it, Synchr says "This is not a Device ID": the code has a check built in, so a typo cannot connect you to a wrong computer.</li>
-<li><b>Address</b> and <b>Port</b>: leave them empty. Synchr finds the other computer by its Device ID.</li>
-</ul>
-<p>Click <b>OK</b>. In a virtual machine with a shared clipboard you can copy the ID and paste it instead of typing.</p></li>
+<p>Double-click Synchr. The first start can take up to a minute: Synchr makes this computer's own Device ID, shown at the top of the window. Leave Synchr running for the next steps.</p></li>
 
 <li><span class="on other">Other computer</span>
-<h3>Accept the AROS computer</h3>
-<p>Within a minute or two, Syncthing's page shows a box <b>New Device</b>: the AROS computer, under the name shown in Synchr, wants to connect. Click <b>Add Device</b>, then <b>Save</b>.</p>
-<p>No box after five minutes? See <a href="#no-box">the box never appears</a> below.</p></li>
+<h3>Add the AROS computer</h3>
+<p>On Syncthing's page, click <b>Add Remote Device</b> below the list of devices. On the same network the AROS computer may be listed among the nearby devices: click it. Otherwise type the Device ID shown at the top of the Synchr window. You can use uppercase or lowercase letters and leave out the dashes. Give it a name, for example <code>aros</code>, and click <b>Save</b>.</p></li>
+
+<li><span class="on aros">AROS</span>
+<h3>Answer in Synchr</h3>
+<p>Within a minute or two a part called <b>Waiting for your answer</b> appears in the Synchr window: the other computer asks to connect. Click the line, then <b>Add...</b>. The name and the Device ID are already filled in; click <b>OK</b>.</p>
+<p>Nothing after five minutes? See <a href="#no-ask">nothing asks</a> below.</p></li>
 
 <li><span class="on aros">AROS</span>
 <h3>Check that they see each other</h3>
-<p>In Synchr's list of devices, the State of the other computer becomes <b>Connected</b>, or <b>Connected through a relay</b> when a router stands between the two. Until a folder is shared it may add "no folder is shared with it by both sides yet". That is expected: go on with part 2.</p></li>
+<p>In Synchr's list of devices, the State of the other computer becomes <b>Connected</b>, or <b>Connected through a relay</b> when a router stands between the two.</p>
+<p class="aside">The other way round works too: in Synchr click <b>Add device...</b> and type the other computer's Device ID (in Syncthing: <b>Actions</b>, <b>Show ID</b>); Syncthing then asks whether to add the AROS computer.</p></li>
 </ol>
 
 <h2 id="folder">Part 2: share a folder</h2>
 <p class="lead">For the first try, share a new, empty folder. Synchronising works both ways, so a file deleted on one side is also deleted on the other. Once you have seen it work, share the folders you really use.</p>
-<ol class="steps" start="6">
+<ol class="steps" start="5">
 <li><span class="on other">Other computer</span>
-<h3>Make a folder and share it with AROS</h3>
-<p>Click <b>Add Folder</b> below the list of folders. On the <b>General</b> tab:</p>
-<ul>
-<li><b>Folder Label</b>: any name, for example <code>AROS documents</code>.</li>
-<li><b>Folder ID</b>: Syncthing fills in a random code. Replace it with a short word that is easy to type on AROS, for example <code>aros-docs</code>.</li>
-<li><b>Folder Path</b>: where the folder is kept on this computer.</li>
-</ul>
-<p>On the <b>Sharing</b> tab, tick the AROS computer. Click <b>Save</b>.</p>
-<p class="aside">Sharing a folder you already have? Click it in the list, <b>Edit</b>, tick the AROS computer on the <b>Sharing</b> tab and <b>Save</b>. Its Folder ID cannot be changed: you will type it on AROS as it is shown.</p></li>
+<h3>Share a folder with AROS</h3>
+<p>Click <b>Add Folder</b> below the list of folders, give it a <b>Folder Label</b> (for example <code>AROS documents</code>) and a <b>Folder Path</b> on this computer. On the <b>Sharing</b> tab, tick the AROS computer. Click <b>Save</b>.</p>
+<p class="aside">Sharing a folder you already have? Click it in the list, <b>Edit</b>, tick the AROS computer on the <b>Sharing</b> tab and <b>Save</b>.</p></li>
 
 <li><span class="on aros">AROS</span>
-<h3>Add the same folder in Synchr</h3>
-<p>Click the other computer once in the list of devices, then click <b>Add folder...</b> and fill in:</p>
-<ul>
-<li><b>Folder ID</b>: exactly the Folder ID from step 6. Here capital and small letters do matter.</li>
-<li><b>Drawer</b>: the drawer on AROS that should hold the files. The button next to the field opens a file requester. Synchr creates the drawer if it doesn’t exist.</li>
-</ul>
-<p>Click <b>OK</b>.</p></li>
+<h3>Choose a drawer for it</h3>
+<p>Under <b>Waiting for your answer</b> Synchr shows that the other computer shares the folder. Click the line, then <b>Add...</b>. The Folder ID is filled in; choose the <b>Drawer</b> on AROS that should hold the files (the button next to the field opens a file requester) and click <b>OK</b>. Synchr creates the drawer if it doesn’t exist.</p>
+<p class="aside"><b>Ignore</b> instead of <b>Add...</b> stops a device or a folder from asking again.</p></li>
 
 <li><span class="on aros">AROS</span>
 <h3>Try it</h3>
@@ -88,7 +69,7 @@
 
 <h2 id="more-computers">Part 3: your other computers</h2>
 <p class="lead">For each folder, Synchr syncs with one computer. Pick the one you leave on most often. It can share that folder with your other devices.</p>
-<ol class="steps" start="9">
+<ol class="steps" start="8">
 <li><span class="on other">Other computer</span>
 <h3>Pick one computer for AROS</h3>
 <p>Do parts 1 and 2 with that computer only. When it is off, AROS waits and catches up once it is back.</p></li>
@@ -100,7 +81,7 @@
 
 <li><span class="on aros">AROS</span>
 <h3>Different folders from different computers</h3>
-<p>A folder can come from another computer than the first one, for example documents from the laptop and music from the desktop. Add that computer in Synchr too (part 1 again), click it in the list of devices, and add its folder with <b>Add folder...</b> (part 2). Each folder stays with the device it was added under.</p></li>
+<p>A folder can come from another computer than the first one, for example documents from the laptop and music from the desktop. Add that computer in Synchr too (part 1 again), click it in the list of devices, and take its folder when it is offered (part 2). Each folder stays with the device it was added under.</p></li>
 </ol>
 
 <h2 id="trouble">If it does not work</h2>
@@ -109,11 +90,11 @@
 <dt>"not found yet; waiting for it to connect"</dt>
 <dd>Check that Syncthing is running on the other computer and that both computers have a network. The first connection can take a few minutes. If "Use Syncthing's public servers" is not ticked, both computers must be on the same local network.</dd>
 <dt>"the device closed the connection: accept this device there" or "has it accepted this device?"</dt>
-<dd>The other computer has not accepted the AROS computer yet. Do step 4, or add it by hand as described in the next point.</dd>
-<dt id="no-box">The "New Device" box never appears</dt>
-<dd>Add the AROS computer by hand. On the other computer, click <b>Add Remote Device</b> below the list of devices, type the Device ID shown at the top of Synchr's window, and click <b>Save</b>. Here too you can use uppercase or lowercase letters and leave out the dashes.</dd>
+<dd>You added the other computer in Synchr, and it has not accepted the AROS computer yet. In Syncthing, add the AROS computer with <b>Add Remote Device</b> (step 2).</dd>
+<dt id="no-ask">Nothing appears under "Waiting for your answer"</dt>
+<dd>Synchr has to be running when the other computer looks for it. If you added the AROS computer in Syncthing before starting Synchr, Syncthing may wait up to half an hour before it looks again: restart Syncthing on the other computer to make it look at once. If the two computers are not on the same network, "Use Syncthing's public servers" must be ticked in Synchr, and Syncthing needs its global discovery (on by default). Check also that the Device ID was typed without a mistake.</dd>
 <dt>"This is not a Device ID"</dt>
-<dd>A character was mistyped in step 3. Compare it again with the code from step 1; the digits 0, 1 and 8 never occur in a Device ID, so they are read as the letters O, I and B.</dd>
+<dd>A character was mistyped in the Device ID. Compare it again with the one Syncthing shows under <b>Actions</b>, <b>Show ID</b>; the digits 0, 1 and 8 never occur in a Device ID, so they are read as the letters O, I and B.</dd>
 <dt>"Not shared by the other device yet"</dt>
 <dd>On the other computer, open the folder's <b>Edit</b> window and check that the AROS computer is ticked on the <b>Sharing</b> tab. Then check that the Folder ID is exactly the same on both sides, capital letters included.</dd>
 <dt>"Cannot be used"</dt>
