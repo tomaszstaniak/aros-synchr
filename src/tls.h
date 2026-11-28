@@ -75,6 +75,7 @@ typedef struct {
     const unsigned char *expected; /* TLS_CHECK_PIN */
     const char *sni;       /* the server name sent, or NULL */
     int allow_tls12;       /* TLS 1.2 too (web servers); otherwise 1.3 only */
+    int quic;              /* over QUIC (UDP) to ip:port instead of TCP; a client, ALPN bep/1.0 */
 } tls_opts;
 
 /* tls_start with every choice open: a server side, a socket that is
@@ -132,5 +133,34 @@ enum tls_result tls_flush(tls_conn *c, net_ms deadline);
 /* Sends close_notify (best effort, bounded by deadline), frees everything
  * and closes the socket. Safe with NULL. */
 void tls_close(tls_conn *c, net_ms deadline);
+
+/* ---- QUIC, as Syncthing uses it: one bidirectional stream per
+ * connection, opened by the side that connected, carrying BEP exactly as
+ * a TCP connection does. A QUIC connection is used through the same
+ * calls as a TCP one; it has timers of its own besides its socket:
+ * tls_next_event is when it wants to be moved on even if nothing
+ * arrives. Without QUIC in the OpenSSL build tls_quic_available is 0 and
+ * nothing of this does anything. */
+int tls_quic_available(void);
+int tls_is_quic(const tls_conn *c);
+net_ms tls_next_event(const tls_conn *c);
+
+/* A listener on UDP port (family 4 or 6). Connections that come in are
+ * taken with tls_quic_accept (the handshake then goes on with
+ * tls_connect_step, checked as TLS_CHECK_DEVICE); they share the
+ * listener's socket. Datagrams on it that are STUN go to the function set
+ * with tls_quic_set_stun (stun.h); tls_quic_send_raw sends from the same
+ * socket (STUN requests). Freed when the owner and every connection it
+ * gave are done. */
+typedef struct tls_quic_listener tls_quic_listener;
+typedef void (*tls_quic_stun_fn)(void *ctx, const unsigned char *p, size_t n, const net_addr *from);
+tls_quic_listener *tls_quic_listen(const tls_identity *id, int family, unsigned port, tls_log_fn log);
+int tls_quic_listener_socket(const tls_quic_listener *l);
+void tls_quic_listener_step(tls_quic_listener *l);
+net_ms tls_quic_listener_next_event(const tls_quic_listener *l);
+tls_conn *tls_quic_accept(tls_quic_listener *l, char from[NET_ADDR_TEXT]);
+void tls_quic_set_stun(tls_quic_listener *l, tls_quic_stun_fn fn, void *ctx);
+int tls_quic_send_raw(tls_quic_listener *l, const net_addr *to, const void *buf, size_t len);
+void tls_quic_listener_free(tls_quic_listener *l);
 
 #endif

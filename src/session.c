@@ -1,4 +1,5 @@
 #include "session.h"
+#include "version.h"
 
 #include "bep.h"
 #include "fetch.h"
@@ -15,8 +16,8 @@
 #include <string.h>
 #include <time.h>
 
-#define CLIENT_NAME "aros-syncthing"
-#define CLIENT_VERSION "0.0.1-poc"
+#define CLIENT_NAME SYNCHR_CLIENT_NAME
+#define CLIENT_VERSION "v" SYNCHR_VERSION
 
 /* Limits for what the peer may send. Syncthing allows 500 MB; an index
  * batch is far smaller, and a Response carries at most one 16 MiB block
@@ -430,7 +431,7 @@ int session_run(const session_config *cfg, const tls_identity *id, const char **
             cfg->log("sync: two-way, state file %s, folder %s", spath, cfg->dest);
             tw_config tc = { cfg->folder_id, cfg->dest, spath, cfg->peer_id, s.my_id, s.store, cfg->log, cfg->ui,
                              fetch_send, &s, cfg->rescan_seconds, TW_HASH_AUTO,
-                             0, NULL, 0 };
+                             0, NULL, 0, NULL };
             const char *pr;
             if (!(s.tw = tw_new(&tc))) {
                 *result = "OUT_OF_MEMORY";

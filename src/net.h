@@ -25,7 +25,7 @@ enum net_status {
  * where the platform has one. Only differences are meaningful. */
 net_ms net_now(void);
 
-/* Connects to a numeric IPv4 address. On success *sock is a non-blocking
+/* Connects to a numeric IPv4 or IPv6 address (IPv6 without brackets). On success *sock is a non-blocking
  * connected socket owned by the caller until net_close(). */
 enum net_status net_connect(const char *ipv4, unsigned port, net_ms deadline,
                             int *sock, int *err);
@@ -83,7 +83,10 @@ enum net_status net_udp_listen(unsigned port, int *sock, int *err);
  * datagram longer than len is cut to len) and the sender's IPv4 address
  * as text in from_ip ("" when the sender is not IPv4), NET_AGAIN when
  * none is waiting, NET_ERROR otherwise. */
-#define NET_IPV4_TEXT 16
+/* Room for a numeric address as text: IPv4, or IPv6 with an interface
+ * index ("%N") for a link-local one. NET_IPV4_TEXT is the older name. */
+#define NET_ADDR_TEXT 48
+#define NET_IPV4_TEXT NET_ADDR_TEXT
 enum net_status net_udp_recv(int sock, void *buf, size_t len, size_t *done, char from_ip[NET_IPV4_TEXT], int *err);
 
 /* A non-blocking TCP socket listening on every local IPv4 address at
@@ -94,12 +97,48 @@ enum net_status net_tcp_listen(unsigned port, int *sock, int *err);
  * address in from_ip, NET_AGAIN when none waits, NET_ERROR otherwise. */
 enum net_status net_accept(int lsock, int *sock, char from_ip[NET_IPV4_TEXT], int *err);
 
+/* An address of either family, for datagrams. */
+typedef struct {
+    int family;          /* 4 or 6; 0 unknown */
+    unsigned char a[16]; /* IPv4 in the first four bytes; network order */
+    unsigned port, scope;
+} net_addr;
+/* From numeric text (IPv6 without brackets) and a port; 0 or -1. */
+int net_addr_set(net_addr *a, const char *ip, unsigned port);
+void net_addr_text(const net_addr *a, char out[NET_ADDR_TEXT]);
+/* A non-blocking UDP socket of family 4 or 6 bound to port on every local
+ * address (0: one the system chooses; IPv6 only for family 6). */
+enum net_status net_udp_bind(int family, unsigned port, int *sock, int *err);
+/* One datagram with its sender, or one to an address; without waiting
+ * (NET_AGAIN when nothing waits or the socket takes nothing now). */
+enum net_status net_udp_recvfrom(int sock, void *buf, size_t len, size_t *done, net_addr *from, int *err);
+enum net_status net_udp_send(int sock, const net_addr *to, const void *buf, size_t len, int *err);
+
+/* A non-blocking UDP socket on a port the system chooses (for questions
+ * whose answers come back to it). */
+enum net_status net_udp_open(int *sock, int *err);
+/* One datagram to ipv4:port (a multicast group too), without waiting. */
+enum net_status net_udp_sendto(int sock, const char *ipv4, unsigned port, const void *buf, size_t len, int *err);
+/* The local address of a connected socket, as text. */
+enum net_status net_local_ip(int sock, char ip[NET_ADDR_TEXT], int *err);
+
 /* One datagram to every machine on the local network (255.255.255.255)
  * at port, from the UDP socket sock. */
 enum net_status net_udp_broadcast(int sock, unsigned port, const void *buf, size_t len, int *err);
 
 /* 1 when text is a numeric IPv4 address (a.b.c.d), 0 otherwise. */
 int net_is_ipv4(const char *text);
+/* 1 when text is a numeric IPv6 address (no brackets; "%N" allowed). */
+int net_is_ipv6(const char *text);
+int net_is_ip(const char *text);
+/* 1 when the system can make IPv6 sockets (asked once). */
+int net_has_ipv6(void);
+/* A non-blocking TCP socket listening on every local IPv6 address at port
+ * (IPv6 only). NET_ERROR where the system has no IPv6. */
+enum net_status net_tcp_listen6(unsigned port, int *sock, int *err);
+/* Our global IPv6 address (the one a connection to the Internet would
+ * leave from), as text; NET_ERROR when there is none. Nothing is sent. */
+enum net_status net_local_ipv6(char out[NET_ADDR_TEXT], int *err);
 /* The IPv4 address of a host name (a numeric address is returned as it
  * is). This one waits: for the system's resolver, as long as it takes. */
 enum net_status net_resolve(const char *host, char ip[NET_IPV4_TEXT], int *err);

@@ -36,8 +36,8 @@
 <h3>Getting started</h3>
 <p>1. Install Syncthing on your other computer or phone, if it is not there yet.</p>
 <p>2. Start Synchr on AROS. The window shows your AROS computer's Device ID.</p>
-<p>3. Click Add device and paste the other computer's Device ID (in Syncthing: Actions, Show ID). Syncthing asks whether to accept the new device: accept it.</p>
-<p>4. In Syncthing, share a folder with the AROS device. In Synchr, click Add folder and choose the drawer on AROS that should hold it.</p>
+<p>3. In Syncthing, click Add Remote Device and pick the AROS computer from the nearby devices, or type its Device ID.</p>
+<p>4. Synchr asks whether to accept the other computer and, once you share a folder with it, which drawer should hold the folder. Click Add each time.</p>
 <p>No addresses to type: Synchr finds the other computer by its Device ID.</p>
 <p><a href="setup.html">The step-by-step guide</a> goes through every click on both computers, and says what to do when something does not connect.</p>
 </div>
@@ -50,7 +50,7 @@
 <article><h3>Work on both sides</h3><p>Write on AROS and keep editing on your laptop, or the other way round. New, changed and deleted files go both ways. If the same file was changed on both sides before they met, nothing is lost: the other version is kept next to it as a conflict copy.</p></article>
 <article><h3>A copy of your AROS work</h3><p>Every drawer you share also lives on another computer and stays up to date as you work. A broken disk or a bad experiment on AROS no longer takes your files with it.</p></article>
 <article><h3>From your phone to AROS</h3><p>Photos, music or notes from a phone that runs Syncthing reach a drawer on AROS without cables, card readers or e-mailing files to yourself.</p></article>
-<article><h3>Works across networks</h3><p>The other computer does not have to be at home. Synchr finds it through Syncthing's public servers, as Syncthing does, and when a router stands in the way the connection goes through a relay.</p></article>
+<article><h3>Works across networks</h3><p>The other computer does not have to be at home. Synchr finds it through Syncthing's public servers, as Syncthing does. It asks your router to open a port, speaks IPv6 and QUIC, and when a router still stands in the way, the connection goes through a relay.</p></article>
 <article><h3>Runs in the background</h3><p>Close the window and synchronising goes on. Tick "Start with the system" and it starts with AROS, without opening the window.</p></article>
 <article><h3>No cloud, no subscription</h3><p>Nothing to sign up for and nothing to pay for storage. Your files are only on your own devices.</p></article>
 </div>
@@ -80,7 +80,7 @@
 <div class="cols">
 <article><h3>Starting it</h3><p>Unpack the archive anywhere and double-click Synchr. The ReadMe in the drawer walks through connecting the first device. On the other side you need <a href="https://syncthing.net/downloads/">Syncthing</a>.</p></article>
 <article><h3>What it needs</h3><p>A working network connection on AROS. Choose the archive for your architecture and ABI; they are not interchangeable.</p></article>
-<article><h3>Not there yet</h3><p>A folder is kept in step with one other device for now. IPv6 and automatic port opening on routers are not supported yet, so connections between different networks go through a relay. Under QEMU, use the rtl8139 network card: with e1000 the system can stop during transfers.</p></article>
+<article><h3>Not there yet</h3><p>A folder is kept in step with one other device for now; your other computers get it through that one. A folder holds up to 100,000 files. Under QEMU, use the rtl8139 network card: with e1000 the system can stop during transfers.</p></article>
 </div>
 </div></section>
 

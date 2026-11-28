@@ -50,6 +50,9 @@ typedef struct {
      * connection each gets a range of its own, so that a Response (which
      * carries only the ID) finds its folder. 0 for a single folder. */
     int32_t id_base;
+    /* Bytes queued on the connection and not yet sent: our index goes
+     * out in batches while this is small. NULL: all at once. */
+    size_t (*pending)(void *ctx);
 } tw_config;
 
 enum { TW_HASH_AUTO = 0, TW_HASH_ALWAYS, TW_HASH_TRUST };
@@ -109,6 +112,19 @@ void tw_cc_self(const tw *t, uint64_t *index_id, int64_t *max_sequence);
  * for us; listed 0 when there is none). Sends our index from there.
  * NULL or an outcome code. */
 const char *tw_peer_cc(tw *t, int listed, uint64_t index_id, int64_t max_sequence);
+/* What we hold of the peer's index (for the peer's entry in our
+ * ClusterConfig): its index ID and the highest sequence stored; 0, 0
+ * when nothing is stored, which asks for the whole index. */
+void tw_cc_peer(const tw *t, uint64_t *index_id, int64_t *max_sequence);
+/* The peer's own entry in its ClusterConfig (listed 0 when it names
+ * none): the same index ID as stored and not behind it means the peer
+ * sends only what follows the stored sequence, and the stored entries are
+ * decided again now; otherwise they are dropped and the whole index is
+ * taken. NULL or an outcome code. */
+const char *tw_peer_own(tw *t, int listed, uint64_t index_id, int64_t max_sequence);
+/* After tw_peer_own: the sequence the peer's index goes on from, 0 when
+ * it is sent whole. */
+int64_t tw_peer_resume_point(const tw *t);
 /* The peer's whole index (as known at connection) has arrived. */
 const char *tw_peer_index_complete(tw *t);
 

@@ -1,5 +1,7 @@
 #include "conf.h"
 
+#include "ip6.h"
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +23,11 @@ void conf_free(conf *c)
     for (size_t i = 0; i < c->ndevices; i++) {
         free(c->devices[i].name);
         free(c->devices[i].ip);
+        for (size_t k = 0; k < c->devices[i].nignored_folders; k++)
+            free(c->devices[i].ignored_folders[k]);
+        free(c->devices[i].ignored_folders);
     }
+    free(c->ignored);
     for (size_t i = 0; i < c->nfolders; i++) {
         free(c->folders[i].id);
         free(c->folders[i].path);
@@ -38,7 +44,49 @@ void conf_init(conf *c)
 {
     memset(c, 0, sizeof *c);
     c->listen_port = CONF_LISTEN_DEFAULT;
-    c->global_discovery = c->relays = c->local_announce = 1;
+    c->global_discovery = c->relays = c->local_announce = c->upnp = c->quic = 1;
+}
+
+int conf_ignore_device(conf *c, const unsigned char id[DEVID_BYTES])
+{
+    if (conf_device_ignored(c, id))
+        return 0;
+    unsigned char (*n)[DEVID_BYTES] = realloc(c->ignored, (c->nignored + 1) * sizeof *n);
+    if (!n)
+        return -1;
+    c->ignored = n;
+    memcpy(n[c->nignored++], id, DEVID_BYTES);
+    return 0;
+}
+
+int conf_device_ignored(const conf *c, const unsigned char id[DEVID_BYTES])
+{
+    for (size_t i = 0; i < c->nignored; i++)
+        if (memcmp(c->ignored[i], id, DEVID_BYTES) == 0)
+            return 1;
+    return 0;
+}
+
+int conf_ignore_folder(conf_device *d, const char *folder_id)
+{
+    if (conf_folder_ignored(d, folder_id))
+        return 0;
+    char **n = realloc(d->ignored_folders, (d->nignored_folders + 1) * sizeof *n);
+    if (!n)
+        return -1;
+    d->ignored_folders = n;
+    if (!(n[d->nignored_folders] = dup(folder_id)))
+        return -1;
+    d->nignored_folders++;
+    return 0;
+}
+
+int conf_folder_ignored(const conf_device *d, const char *folder_id)
+{
+    for (size_t i = 0; i < d->nignored_folders; i++)
+        if (strcmp(d->ignored_folders[i], folder_id) == 0)
+            return 1;
+    return 0;
 }
 
 static int has_space(const char *s)
@@ -56,12 +104,26 @@ static int parse_address(const char *v, char **ip, unsigned *port)
 {
     unsigned a, b, c, d, p;
     char tail;
-    if (sscanf(v, "%3u.%3u.%3u.%3u:%5u%c", &a, &b, &c, &d, &p, &tail) != 5)
-        return -1;
-    if (a > 255 || b > 255 || c > 255 || d > 255 || p < 1 || p > 65535)
-        return -1;
-    char text[32];
-    snprintf(text, sizeof text, "%u.%u.%u.%u", a, b, c, d);
+    char text[64];
+    if (v[0] == '[') {
+        /* [IPv6]:port */
+        const char *close = strchr(v, ']');
+        char *e;
+        if (!close || close[1] != ':' || (size_t)(close - v - 1) >= sizeof text)
+            return -1;
+        memcpy(text, v + 1, (size_t)(close - v - 1));
+        text[close - v - 1] = 0;
+        long lp = strtol(close + 2, &e, 10);
+        if (!close[2] || *e || lp < 1 || lp > 65535 || !ip6_is_text(text) || strcmp(text, "::") == 0)
+            return -1;
+        p = (unsigned)lp;
+    } else {
+        if (sscanf(v, "%3u.%3u.%3u.%3u:%5u%c", &a, &b, &c, &d, &p, &tail) != 5)
+            return -1;
+        if (a > 255 || b > 255 || c > 255 || d > 255 || p < 1 || p > 65535)
+            return -1;
+        snprintf(text, sizeof text, "%u.%u.%u.%u", a, b, c, d);
+    }
     if (!(*ip = dup(text)))
         return -1;
     *port = p;
@@ -183,6 +245,17 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
                 FAIL("out of memory");
             c->nfolders++;
             in = FOLDER;
+        } else if (strcmp(key, "ignore-device") == 0) {
+            unsigned char id[DEVID_BYTES];
+            if (devid_parse(v, id) != 0)
+                FAIL("line %d: \"%s\" is not a Device ID", line, v);
+            if (conf_ignore_device(c, id) != 0)
+                FAIL("out of memory");
+        } else if (in == DEVICE && strcmp(key, "ignore-folder") == 0) {
+            if (has_space(v))
+                FAIL("line %d: a folder ID has no spaces", line);
+            if (conf_ignore_folder(&c->devices[c->ndevices - 1], v) != 0)
+                FAIL("out of memory");
         } else if (in == TOP && strcmp(key, "name") == 0) {
             if (c->name)
                 FAIL("line %d: name is given twice", line);
@@ -198,11 +271,16 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
             else
                 c->listen_port = (unsigned)p;
         } else if (in == TOP && (strcmp(key, "global-discovery") == 0 || strcmp(key, "relays") == 0
-                                 || strcmp(key, "local-announce") == 0)) {
+                                 || strcmp(key, "local-announce") == 0 || strcmp(key, "upnp") == 0
+                                 || strcmp(key, "quic") == 0)) {
             int on = strcmp(v, "on") == 0;
             if (!on && strcmp(v, "off") != 0)
                 FAIL("line %d: %s is on or off", line, key);
-            *(key[0] == 'g' ? &c->global_discovery : key[0] == 'r' ? &c->relays : &c->local_announce) = on;
+            *(key[0] == 'g'   ? &c->global_discovery
+              : key[0] == 'r' ? &c->relays
+              : key[0] == 'u' ? &c->upnp
+              : key[0] == 'q' ? &c->quic
+                              : &c->local_announce) = on;
         } else if (in == TOP && strcmp(key, "discovery-server") == 0) {
             if (c->discovery_server || strncmp(v, "https://", 8) != 0 || has_space(v))
                 FAIL("line %d: discovery-server is one https:// address", line);
@@ -225,8 +303,13 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
             if (dev.has_address)
                 FAIL("line %d: address is given twice", line);
             /* `dynamic`: ip stays NULL and port 0, as without the line. */
-            if (strcmp(v, "dynamic") != 0 && parse_address(v, &d->ip, &d->port) != 0)
-                FAIL("line %d: \"%s\" is not an address of the form 192.168.1.10:22000, nor the word dynamic", line,
+            const char *av = v;
+            if (strncmp(v, "quic://", 7) == 0) {
+                d->quic = 1;
+                av = v + 7;
+            }
+            if (strcmp(v, "dynamic") != 0 && parse_address(av, &d->ip, &d->port) != 0)
+                FAIL("line %d: \"%s\" is not an address of the form 192.168.1.10:22000 or [2001:db8::1]:22000, nor the word dynamic", line,
                      v);
             dev.has_address = 1;
         } else if (in == FOLDER && strcmp(key, "path") == 0) {
@@ -253,8 +336,6 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
     }
     END_DEVICE();
     END_FOLDER();
-    if (c->nfolders == 0 && !conf_allow_no_folder)
-        FAIL("no folder is defined");
     for (size_t i = 0; i < c->nfolders; i++) {
         size_t d;
         for (d = 0; d < c->ndevices; d++)
@@ -369,6 +450,12 @@ int conf_save(const char *path, const conf *c, char *why, size_t why_len)
             snprintf(why, why_len, "device %lu: name and address must be single words", (unsigned long)i + 1);
             return -1;
         }
+    for (size_t i = 0; i < c->ndevices; i++)
+        for (size_t k = 0; k < c->devices[i].nignored_folders; k++)
+            if (!word_ok(c->devices[i].ignored_folders[k])) {
+                snprintf(why, why_len, "device %lu: a folder ID to ignore must be one word", (unsigned long)i + 1);
+                return -1;
+            }
     for (size_t i = 0; i < c->nfolders; i++)
         if (!word_ok(c->folders[i].id) || !line_ok(c->folders[i].path) || c->folders[i].device >= c->ndevices) {
             snprintf(why, why_len, "folder %lu: bad ID, path or device", (unsigned long)i + 1);
@@ -386,20 +473,29 @@ int conf_save(const char *path, const conf *c, char *why, size_t why_len)
         fprintf(f, "listen %u\n", c->listen_port);
     else
         fprintf(f, "listen off\n");
-    fprintf(f, "global-discovery %s\nrelays %s\nlocal-announce %s\n", c->global_discovery ? "on" : "off",
-            c->relays ? "on" : "off", c->local_announce ? "on" : "off");
+    fprintf(f, "global-discovery %s\nrelays %s\nlocal-announce %s\nupnp %s\nquic %s\n",
+            c->global_discovery ? "on" : "off", c->relays ? "on" : "off", c->local_announce ? "on" : "off",
+            c->upnp ? "on" : "off", c->quic ? "on" : "off");
     if (c->discovery_server)
         fprintf(f, "discovery-server %s\n", c->discovery_server);
     if (c->relay)
         fprintf(f, "relay %s\n", c->relay);
+    for (size_t i = 0; i < c->nignored; i++) {
+        char id[DEVID_TEXT_SIZE];
+        devid_format(c->ignored[i], id);
+        fprintf(f, "ignore-device %s\n", id);
+    }
     for (size_t i = 0; i < c->ndevices; i++) {
         char id[DEVID_TEXT_SIZE];
         devid_format(c->devices[i].id, id);
         fprintf(f, "\ndevice %s\n  id %s\n", c->devices[i].name, id);
         if (c->devices[i].ip)
-            fprintf(f, "  address %s:%u\n", c->devices[i].ip, c->devices[i].port);
+            fprintf(f, strchr(c->devices[i].ip, ':') ? "  address %s[%s]:%u\n" : "  address %s%s:%u\n",
+                    c->devices[i].quic ? "quic://" : "", c->devices[i].ip, c->devices[i].port);
         else
             fprintf(f, "  address dynamic\n");
+        for (size_t k = 0; k < c->devices[i].nignored_folders; k++)
+            fprintf(f, "  ignore-folder %s\n", c->devices[i].ignored_folders[k]);
     }
     for (size_t i = 0; i < c->nfolders; i++)
         fprintf(f, "\nfolder %s\n  path %s\n  with %s\n  rescan %ld\n", c->folders[i].id, c->folders[i].path,

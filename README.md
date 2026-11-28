@@ -50,11 +50,11 @@ system.
    yet ([downloads](https://syncthing.net/downloads/)).
 2. Install Synchr on AROS (below) and double-click it. The window shows
    your AROS computer's Device ID.
-3. In Synchr, Add device: paste the other computer's Device ID (in
-   Syncthing: Actions, Show ID). Syncthing on the other side asks whether
-   to accept the new device; accept it.
-4. In Syncthing, share a folder with the AROS device. In Synchr, Add
-   folder: the same folder ID and the drawer on AROS that should hold it.
+3. In Syncthing, Add Remote Device: pick the AROS computer from the
+   nearby devices, or type its Device ID.
+4. Synchr asks under "Waiting for your answer" whether to accept the
+   other computer, and later which drawer should hold a folder it shares
+   with you. Click Add each time.
 
 The [step-by-step guide](https://tomaszstaniak.github.io/aros-synchr/setup.html)
 goes through every click on both computers and says what to do when
@@ -88,9 +88,7 @@ connection on AROS.
 - A folder is kept in step with one other device for now. Your other
   computers get it through that one, as described in the
   [guide](https://tomaszstaniak.github.io/aros-synchr/setup.html#more-computers).
-- IPv6 and automatic port opening on routers (UPnP) are not supported
-  yet. Without them, connections between different networks go through a
-  relay, which works but is slower.
+- A folder holds up to 100,000 files.
 - File names with letters outside ASCII have not been tested yet.
 - Known issue: on AROS in QEMU with the e1000 network card, the whole
   system can stop while Synchr is transferring. The rtl8139 card works.

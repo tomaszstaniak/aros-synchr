@@ -1,5 +1,7 @@
 #include "net.h"
 
+#include "ip6.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +68,58 @@ static int set_nonblocking(int s)
 
 /* Formatted here: inet_ntoa() is a library call on AROS and keeps its
  * answer in a shared buffer everywhere. */
+int net_is_ipv6(const char *text)
+{
+    return ip6_is_text(text);
+}
+
+int net_has_ipv6(void)
+{
+    static int known = -1;
+    if (known < 0) {
+        int sk = socket(AF_INET6, SOCK_DGRAM, 0);
+        known = sk >= 0;
+        if (sk >= 0)
+            SOCK_CLOSE(sk);
+    }
+    return known;
+}
+
+int net_is_ip(const char *text)
+{
+    return net_is_ipv4(text) || net_is_ipv6(text);
+}
+
+typedef union {
+    struct sockaddr sa;
+    struct sockaddr_in in;
+    struct sockaddr_in6 in6;
+} any_addr;
+
+static socklen_t set_in6(any_addr *u, const unsigned char a[16], unsigned scope, unsigned port)
+{
+    memset(u, 0, sizeof *u);
+#if defined(__AROS__) || defined(__APPLE__)
+    u->in6.sin6_len = sizeof u->in6;
+#endif
+    u->in6.sin6_family = AF_INET6;
+    u->in6.sin6_port = htons((unsigned short)port);
+    memcpy(&u->in6.sin6_addr, a, 16);
+    u->in6.sin6_scope_id = scope;
+    return sizeof u->in6;
+}
+
+static void ipv4_text(unsigned long a, char out[NET_IPV4_TEXT]);
+
+static void addr_text(const any_addr *u, char out[NET_ADDR_TEXT])
+{
+    out[0] = 0;
+    if (u->sa.sa_family == AF_INET)
+        ipv4_text(ntohl(u->in.sin_addr.s_addr), out);
+    else if (u->sa.sa_family == AF_INET6)
+        ip6_text((const unsigned char *)&u->in6.sin6_addr, u->in6.sin6_scope_id, out);
+}
+
 static void ipv4_text(unsigned long a, char out[NET_IPV4_TEXT])
 {
     snprintf(out, NET_IPV4_TEXT, "%lu.%lu.%lu.%lu", (a >> 24) & 255, (a >> 16) & 255, (a >> 8) & 255, a & 255);
@@ -127,20 +181,34 @@ enum net_status net_wait(int sock, int for_write, net_ms deadline, int *err)
     return net_wait_rw(sock, !for_write, for_write, deadline, err);
 }
 
-enum net_status net_connect_start(const char *ipv4, unsigned port, int *sock, int *err)
+enum net_status net_connect_start(const char *ip, unsigned port, int *sock, int *err)
 {
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((unsigned short)port);
-    /* inet_addr() rather than inet_pton(): on ABIv11 inet_pton is a
-     * miami.library call, and a numeric dotted quad is all we accept. */
-    sa.sin_addr.s_addr = inet_addr((char *)ipv4);
-    if (port == 0 || port > 65535 || sa.sin_addr.s_addr == INADDR_NONE) {
-        *err = EINVAL;
-        return NET_ERROR;
+    any_addr u;
+    socklen_t ulen;
+    unsigned char a6[16];
+    unsigned scope = 0;
+    int family = AF_INET;
+    memset(&u, 0, sizeof u);
+    if (strchr(ip, ':')) {
+        if (ip6_parse(ip, a6, &scope) != 0 || port == 0 || port > 65535) {
+            *err = EINVAL;
+            return NET_ERROR;
+        }
+        ulen = set_in6(&u, a6, scope, port);
+        family = AF_INET6;
+    } else {
+        u.in.sin_family = AF_INET;
+        u.in.sin_port = htons((unsigned short)port);
+        /* inet_addr() rather than inet_pton(): on ABIv11 inet_pton is a
+         * miami.library call, and a numeric dotted quad is all we accept. */
+        u.in.sin_addr.s_addr = inet_addr((char *)ip);
+        ulen = sizeof u.in;
+        if (port == 0 || port > 65535 || u.in.sin_addr.s_addr == INADDR_NONE) {
+            *err = EINVAL;
+            return NET_ERROR;
+        }
     }
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = socket(family, SOCK_STREAM, 0);
     if (s < 0) {
         *err = SOCK_ERRNO();
         return NET_ERROR;
@@ -165,7 +233,7 @@ enum net_status net_connect_start(const char *ipv4, unsigned port, int *sock, in
         return NET_ERROR;
     }
     *sock = s;
-    if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0) {
+    if (connect(s, &u.sa, ulen) < 0) {
         int e = SOCK_ERRNO();
         if (e != EINPROGRESS && !would_block(e)) {
             *err = e;
@@ -378,6 +446,182 @@ enum net_status net_udp_listen(unsigned port, int *sock, int *err)
     return NET_OK;
 }
 
+int net_addr_set(net_addr *a, const char *ip, unsigned port)
+{
+    memset(a, 0, sizeof *a);
+    a->port = port;
+    if (strchr(ip, ':')) {
+        a->family = 6;
+        return ip6_parse(ip, a->a, &a->scope);
+    }
+    unsigned long v = inet_addr((char *)ip);
+    if (v == INADDR_NONE || !net_is_ipv4(ip))
+        return -1;
+    a->family = 4;
+    memcpy(a->a, &v, 4); /* network order */
+    return 0;
+}
+
+void net_addr_text(const net_addr *a, char out[NET_ADDR_TEXT])
+{
+    if (a->family == 6) {
+        ip6_text(a->a, a->scope, out);
+    } else {
+        unsigned long v;
+        memcpy(&v, a->a, 4);
+        ipv4_text(ntohl(v), out);
+    }
+}
+
+static socklen_t to_sockaddr(const net_addr *n, any_addr *u)
+{
+    memset(u, 0, sizeof *u);
+    if (n->family == 6)
+        return set_in6(u, n->a, n->scope, n->port);
+    u->in.sin_family = AF_INET;
+    u->in.sin_port = htons((unsigned short)n->port);
+    memcpy(&u->in.sin_addr.s_addr, n->a, 4);
+    return sizeof u->in;
+}
+
+static int from_sockaddr(const any_addr *u, net_addr *n)
+{
+    memset(n, 0, sizeof *n);
+    if (u->sa.sa_family == AF_INET) {
+        n->family = 4;
+        memcpy(n->a, &u->in.sin_addr.s_addr, 4);
+        n->port = ntohs(u->in.sin_port);
+        return 0;
+    }
+    if (u->sa.sa_family == AF_INET6) {
+        n->family = 6;
+        memcpy(n->a, &u->in6.sin6_addr, 16);
+        n->port = ntohs(u->in6.sin6_port);
+        n->scope = u->in6.sin6_scope_id;
+        return 0;
+    }
+    return -1;
+}
+
+enum net_status net_udp_bind(int family, unsigned port, int *sock, int *err)
+{
+    any_addr u;
+    socklen_t ulen;
+    int s = socket(family == 6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+        *err = SOCK_ERRNO();
+        return NET_ERROR;
+    }
+    int one = 1;
+    if (family == 6) {
+        static const unsigned char any[16] = { 0 };
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&one, sizeof one);
+        ulen = set_in6(&u, any, 0, port);
+    } else {
+        memset(&u, 0, sizeof u);
+        u.in.sin_family = AF_INET;
+        u.in.sin_port = htons((unsigned short)port);
+        u.in.sin_addr.s_addr = htonl(INADDR_ANY);
+        ulen = sizeof u.in;
+    }
+    if (bind(s, &u.sa, ulen) < 0 || set_nonblocking(s) < 0) {
+        *err = SOCK_ERRNO();
+        SOCK_CLOSE(s);
+        return NET_ERROR;
+    }
+    *sock = s;
+    return NET_OK;
+}
+
+enum net_status net_udp_recvfrom(int sock, void *buf, size_t len, size_t *done, net_addr *from, int *err)
+{
+    any_addr u;
+    socklen_t ulen = sizeof u;
+    memset(&u, 0, sizeof u);
+    long r = recvfrom(sock, buf, len, 0, &u.sa, &ulen);
+    if (r < 0) {
+        int e = SOCK_ERRNO();
+        if (would_block(e))
+            return NET_AGAIN;
+        *err = e;
+        return NET_ERROR;
+    }
+    if (from_sockaddr(&u, from) != 0)
+        memset(from, 0, sizeof *from);
+    *done = (size_t)r;
+    return NET_OK;
+}
+
+enum net_status net_udp_send(int sock, const net_addr *to, const void *buf, size_t len, int *err)
+{
+    any_addr u;
+    socklen_t ulen = to_sockaddr(to, &u);
+    long r = sendto(sock, (void *)buf, len, 0, &u.sa, ulen);
+    if (r < 0) {
+        int e = SOCK_ERRNO();
+        if (would_block(e) || e == ENOBUFS)
+            return NET_AGAIN; /* a full send buffer: later */
+        *err = e;
+        return NET_ERROR;
+    }
+    return NET_OK;
+}
+
+enum net_status net_udp_open(int *sock, int *err)
+{
+    struct sockaddr_in sa;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+        *err = SOCK_ERRNO();
+        return NET_ERROR;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) < 0 || set_nonblocking(s) < 0) {
+        *err = SOCK_ERRNO();
+        SOCK_CLOSE(s);
+        return NET_ERROR;
+    }
+    *sock = s;
+    return NET_OK;
+}
+
+enum net_status net_udp_sendto(int sock, const char *ipv4, unsigned port, const void *buf, size_t len, int *err)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    sa.sin_addr.s_addr = inet_addr((char *)ipv4);
+    if (port == 0 || port > 65535 || sa.sin_addr.s_addr == INADDR_NONE) {
+        *err = EINVAL;
+        return NET_ERROR;
+    }
+    long r = sendto(sock, (void *)buf, len, 0, (struct sockaddr *)&sa, sizeof sa);
+    if (r < 0) {
+        int e = SOCK_ERRNO();
+        if (would_block(e))
+            return NET_AGAIN;
+        *err = e;
+        return NET_ERROR;
+    }
+    return NET_OK;
+}
+
+enum net_status net_local_ip(int sock, char ip[NET_ADDR_TEXT], int *err)
+{
+    any_addr sa;
+    socklen_t salen = sizeof sa;
+    memset(&sa, 0, sizeof sa);
+    if (getsockname(sock, &sa.sa, &salen) < 0) {
+        *err = SOCK_ERRNO();
+        return NET_ERROR;
+    }
+    addr_text(&sa, ip);
+    return ip[0] ? NET_OK : NET_ERROR;
+}
+
 enum net_status net_udp_recv(int sock, void *buf, size_t len, size_t *done, char from_ip[NET_IPV4_TEXT], int *err)
 {
     struct sockaddr_in sa;
@@ -428,13 +672,75 @@ enum net_status net_tcp_listen(unsigned port, int *sock, int *err)
     return NET_OK;
 }
 
+enum net_status net_tcp_listen6(unsigned port, int *sock, int *err)
+{
+    any_addr u;
+    if (port == 0 || port > 65535) {
+        *err = EINVAL;
+        return NET_ERROR;
+    }
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    if (s < 0) {
+        *err = SOCK_ERRNO();
+        return NET_ERROR;
+    }
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (void *)&one, sizeof one);
+    /* IPv6 only: IPv4 has its own listener on the same port. */
+    if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&one, sizeof one) < 0) {
+        *err = SOCK_ERRNO();
+        SOCK_CLOSE(s);
+        return NET_ERROR;
+    }
+    static const unsigned char any[16] = { 0 };
+    socklen_t ulen = set_in6(&u, any, 0, port);
+    if (bind(s, &u.sa, ulen) < 0 || listen(s, 8) < 0 || set_nonblocking(s) < 0) {
+        *err = SOCK_ERRNO();
+        SOCK_CLOSE(s);
+        return NET_ERROR;
+    }
+    *sock = s;
+    return NET_OK;
+}
+
+enum net_status net_local_ipv6(char out[NET_ADDR_TEXT], int *err)
+{
+    /* The address a datagram to a public IPv6 address would leave from:
+     * a connected UDP socket sends nothing until asked to. */
+    static const unsigned char probe[16] = { 0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88 };
+    any_addr u, me;
+    out[0] = 0;
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (s < 0) {
+        *err = SOCK_ERRNO();
+        return NET_ERROR;
+    }
+    socklen_t ulen = set_in6(&u, probe, 0, 53), mlen = sizeof me;
+    memset(&me, 0, sizeof me);
+    int bad = connect(s, &u.sa, ulen) < 0 || getsockname(s, &me.sa, &mlen) < 0 || me.sa.sa_family != AF_INET6;
+    if (bad)
+        *err = SOCK_ERRNO();
+    SOCK_CLOSE(s);
+    if (bad)
+        return NET_ERROR;
+    const unsigned char *a = (const unsigned char *)&me.in6.sin6_addr;
+    /* Global unicast only (2000::/3): link-local, loopback and unique local
+     * addresses are no use to a device elsewhere. */
+    if ((a[0] & 0xe0) != 0x20) {
+        *err = EADDRNOTAVAIL;
+        return NET_ERROR;
+    }
+    ip6_text(a, 0, out);
+    return NET_OK;
+}
+
 enum net_status net_accept(int lsock, int *sock, char from_ip[NET_IPV4_TEXT], int *err)
 {
-    struct sockaddr_in sa;
+    any_addr sa;
     socklen_t salen = sizeof sa;
     memset(&sa, 0, sizeof sa);
     from_ip[0] = 0;
-    int s = accept(lsock, (struct sockaddr *)&sa, &salen);
+    int s = accept(lsock, &sa.sa, &salen);
     if (s < 0) {
         int e = SOCK_ERRNO();
         if (would_block(e) || e == ECONNABORTED)
@@ -451,8 +757,7 @@ enum net_status net_accept(int lsock, int *sock, char from_ip[NET_IPV4_TEXT], in
         SOCK_CLOSE(s);
         return NET_ERROR;
     }
-    if (sa.sin_family == AF_INET)
-        ipv4_text(ntohl(sa.sin_addr.s_addr), from_ip);
+    addr_text(&sa, from_ip);
     *sock = s;
     return NET_OK;
 }
@@ -525,18 +830,18 @@ enum net_status net_resolve(const char *host, char ip[NET_IPV4_TEXT], int *err)
 
 enum net_status net_peer_ip(int sock, char ip[NET_IPV4_TEXT], int *err)
 {
-    struct sockaddr_in sa;
+    any_addr sa;
     socklen_t salen = sizeof sa;
     memset(&sa, 0, sizeof sa);
-    if (getpeername(sock, (struct sockaddr *)&sa, &salen) < 0) {
+    if (getpeername(sock, &sa.sa, &salen) < 0) {
         *err = SOCK_ERRNO();
         return NET_ERROR;
     }
-    if (sa.sin_family != AF_INET) {
+    if (sa.sa.sa_family != AF_INET && sa.sa.sa_family != AF_INET6) {
         *err = EAFNOSUPPORT;
         return NET_ERROR;
     }
-    ipv4_text(ntohl(sa.sin_addr.s_addr), ip);
+    addr_text(&sa, ip);
     return NET_OK;
 }
 

@@ -160,7 +160,9 @@ footer nav a:hover{color:var(--ink)}
 .before h2{font-size:21px;margin-bottom:12px}
 .before ul{margin:0}
 .steps{list-style:none;counter-reset:step;padding:0;margin:0}
+.steps[start="5"]{counter-reset:step 4}
 .steps[start="6"]{counter-reset:step 5}
+.steps[start="8"]{counter-reset:step 7}
 .steps[start="9"]{counter-reset:step 8}
 .steps > li{counter-increment:step;position:relative;padding:0 0 30px 46px;margin:0 0 0 18px;border-left:1px solid var(--line)}
 .steps > li:last-child{border-left-color:transparent}

@@ -80,8 +80,9 @@ st_jent_input() {
 # the program must select JITTER explicitly and fails if it is unusable;
 # there is nothing to fall back to.
 st_openssl_options() {
+    # QUIC needs the datagram layer (no-dgram turns QUIC off too).
     echo "no-shared no-asm no-threads no-apps no-tests no-docs no-dso" \
-        "no-engine no-ui-console no-ssl3 no-dgram no-comp" \
+        "no-engine no-ui-console no-ssl3 $( [ "${ST_OPENSSL_QUIC:-1}" = 1 ] || echo no-dgram ) no-comp" \
         "no-secure-memory no-async no-afalgeng no-ktls" \
         "--with-rand-seed=none enable-jitter" \
         "--with-jitter-include=$1/include --with-jitter-lib=$1/lib"
@@ -94,6 +95,6 @@ st_dep_inputs() {
         "$OPENSSL_TARBALL" "$(st_jent_input)" $(st_openssl_options "$1")
 }
 
-ST_DEPS="$ST_ROOT/deps/$ST_TARGET"
+ST_DEPS="${ST_DEPS_DIR:-$ST_ROOT/deps/$ST_TARGET}"
 ST_BUILD="$ST_ROOT/build/$ST_TARGET"
 export ST_DEPS ST_BUILD

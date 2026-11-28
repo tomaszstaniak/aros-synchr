@@ -89,6 +89,8 @@ listen off
 global-discovery off
 relays off
 local-announce off
+upnp off
+quic off
 
 device alpha
   id $A
@@ -267,7 +269,7 @@ echo "  m2: changes both ways in three folders within $took s"
 
 # c1: the control interface: status of every device and folder, a scan
 # on request, and what is refused.
-ctl VERSION | grep -q '^aros-syncthing .* control 1$' || fail "c1: VERSION: $(ctl VERSION)"
+ctl VERSION | grep -q '^synchr .* control 1$' || fail "c1: VERSION: $(ctl VERSION)"
 for _ in $(seq 1 40); do ctl STATUS > "$W/status.txt"; [ "$(grep -c '^folder multi-[ab][12] in-sync' "$W/status.txt")" = 4 ] && break; sleep 0.5; done
 st() { grep -q "$1" "$W/status.txt" || { cat "$W/status.txt"; fail "c1: STATUS lacks: $1"; }; }
 st '^device alpha connected sessions=1 retry=0 last=- address=127.0.0.1:22152 via=direct addresses=1$'
@@ -280,7 +282,7 @@ st '^folder multi-b2 in-sync device=beta '
 st '^folder multi-a3 unusable device=alpha why=BAD_DESTINATION '
 st '^folder multi-none not-shared device=alpha '
 st '^folder multi-dead idle device=closed '
-st '^network listen=- relay=- announced=- unknown=-$'
+st '^network listen=- relay=- announced=- unknown=- ipv6=- upnp=- quic=-$'
 [ "$(wc -l < "$W/status.txt" | tr -d ' ')" = 13 ] || fail "c1: STATUS has $(wc -l < "$W/status.txt") lines, expected 13"
 printf 'needs a scan on request\n' > "$(ldir b2)/asked.txt"
 sleep 4
@@ -393,8 +395,9 @@ EPID=
 [ "$(tail -1 "$LOG" | sed 's/^\[[^]]*\] //')" = "RESULT PASS STOPPED" ] || fail "m6: last line $(tail -1 "$LOG")"
 grep -q "ERROR: AddressSanitizer\|runtime error" "$W/console.txt" && fail "m6: sanitizer report"
 # One per folder that could be read, connected or not (all eight).
-[ "$(ls "$W/id" | grep -c '^state-')" = 8 ] || fail "m6: expected eight state files, have: $(ls "$W/id")"
-echo "  m6: stopped cleanly, a state file for every folder"
+[ "$(ls "$W/id" | grep -c '^state-.*\.txt$')" = 8 ] || fail "m6: expected eight state files, have: $(ls "$W/id")"
+[ "$(ls "$W/id" | grep -c '^state-.*\.txt\.peer$')" -ge 1 ] || fail "m6: no file with the peer's entries"
+echo "  m6: stopped cleanly, a state file for every folder, the peers' entries kept"
 
 # m7: a second start announces nothing again and a bad configuration is refused.
 LOG="$W/second.log"

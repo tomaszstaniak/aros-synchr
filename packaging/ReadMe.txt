@@ -17,27 +17,35 @@ drawer Synchr; nothing is written anywhere else until you ask for it.
 
 Getting started
 
-You need the other computer's Device ID. In Syncthing there: Actions,
-Show ID.
+Start Synchr first, then do the rest on the other computer: no Device ID
+has to be typed on AROS.
 
 1. Double-click Synchr. The first start takes a moment: it makes this
    computer's own Device ID, shown at the top of the window.
 
-2. Add device: give the other computer a name (one word) and paste or
-   type its Device ID. Leave the address empty: Synchr finds the other
-   computer on the local network, or anywhere through Syncthing's public
-   servers, as Syncthing does. A numeric address (for example
-   192.168.1.10) and port (22000 unless changed) can be typed instead.
+2. On the other computer, in Syncthing: Add Remote Device. On the same
+   network this computer may be listed under the nearby devices: pick
+   it. Otherwise type the Device ID shown at the top of the Synchr window
+   (capital or small letters and the dashes do not matter). Save.
 
-3. On the other computer, Syncthing asks whether to add this new device:
-   accept it. (If it does not ask, add it there by hand with the Device ID
-   shown in Synchr: Copy puts it on the clipboard.)
+3. In Synchr, under "Waiting for your answer": the other computer asks
+   to connect. Add, then OK (the name is filled in).
 
-4. On the other computer, share a folder with this device. Note the
-   folder's ID (in Syncthing: the folder's Edit window, Folder ID).
+4. On the other computer, share a folder with this device (the folder's
+   Edit window, Sharing). In Synchr the folder is offered under "Waiting
+   for your answer": Add, choose the drawer on AROS that should hold it,
+   OK. The drawer is made if it is not there.
 
-5. In Synchr, select the device, Add folder: the same folder ID, and the
-   drawer to keep in step with it. The drawer is made if it is not there.
+Ignore under "Waiting for your answer" stops a device or folder from
+asking again.
+
+The other way round works too: Add device in Synchr with the other
+computer's Device ID (in Syncthing: Actions, Show ID), and Add folder
+with the folder's ID (in Syncthing: the folder's Edit window).
+
+If Syncthing was told about this computer while Synchr was not running,
+it may wait up to half an hour before it looks again; restarting
+Syncthing makes it look at once.
 
 The lists show what is happening: Connected, Up to date, files received
 and deleted. Pause / resume stops one folder for a while; Read again now
@@ -58,8 +66,13 @@ without being able to read it: both computers check each other's Device
 ID and encrypt everything between them. The answers of these servers
 are not trusted for anything else.
 
-Synchr also waits for connections on TCP port 22000, and announces
-itself on the local network, so the other computer can connect to it.
+Synchr also waits for connections on port 22000 (TCP and QUIC over UDP,
+over IPv4 and, where the system has it, IPv6), and announces itself on
+the local network, so the other computer can connect to it. If the
+router allows it (UPnP), Synchr asks it to pass port 22000 through, and
+it finds its address as seen from outside for QUIC (STUN), so that
+computers elsewhere can often connect directly instead of through a
+relay.
 
 Untick the box to use only the local network and typed addresses.
 
@@ -77,9 +90,9 @@ Synchr.info in SYS:WBStartup.
 
 What it does not do yet
 
-- A folder is shared with one other computer.
-- Connections over IPv6 and QUIC are not made, and routers are not asked
-  to open a port (UPnP): without one, connections go through a relay.
+- A folder is shared with one other computer. Your other computers get
+  it through that one, as Syncthing passes folders on.
+- A folder holds up to 100,000 files.
 - File names with letters outside ASCII have not been tested.
 - Links and other special files are not synchronised.
 

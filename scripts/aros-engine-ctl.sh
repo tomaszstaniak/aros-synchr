@@ -50,6 +50,8 @@ listen off
 global-discovery off
 relays off
 local-announce off
+upnp off
+quic off
 
 device peer
   id $peer_id
@@ -130,7 +132,7 @@ verify)
     has() { grep -q "$2" "$got/$1" 2> /dev/null || { bad "$1 lacks: $2"; [ -f "$got/$1" ] && sed 's/^/    /' "$got/$1"; }; }
     [ -f "$got/9-done.txt" ] || bad "the guest script did not reach its end"
     has 1-no-engine.txt '^rc=20'
-    has 2-version.txt '^aros-syncthing .* control 1'
+    has 2-version.txt '^synchr .* control 1'
     has 3-status.txt '^device peer connected sessions=1 '
     has 3-status.txt "^folder cfa-$tag in-sync device=peer "
     has 3-status.txt "^folder cfb-$tag in-sync device=peer "

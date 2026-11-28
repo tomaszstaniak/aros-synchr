@@ -9,6 +9,12 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#ifndef OPENSSL_NO_QUIC
+#include <openssl/quic.h>
+#endif
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -52,6 +58,14 @@ struct tls_conn {
     char ip[48];
     unsigned port;
     net_ms t0;
+    /* QUIC (tls_opts.quic, tls_quic_accept): ssl is the stream the BEP
+     * bytes go over: the connection itself on our side's default stream
+     * (client), or the stream the peer opened (server, NULL until then);
+     * qconn is the connection. */
+    int quic;
+    SSL *qconn;
+    struct qsock *qs;
+    struct tls_quic_listener *ql;
 };
 
 enum { ST_UP = 0, ST_TCP, ST_HANDSHAKE };
@@ -411,10 +425,16 @@ static enum tls_result wait_for(tls_conn *c, int ssl_err, net_ms deadline)
     return TLS_E_IO;
 }
 
+static void quic_close(tls_conn *c);
+
 void tls_close(tls_conn *c, net_ms deadline)
 {
     if (!c)
         return;
+    if (c->quic) {
+        quic_close(c);
+        return;
+    }
     if (c->ssl && !c->sb.eof) {
         /* close_notify only; we do not wait for the peer's, so one
          * attempt plus waits for a writable socket is enough. */
@@ -445,8 +465,12 @@ void tls_abort(tls_conn *c)
     tls_close(c, 0);
 }
 
+static enum tls_result quic_start(const tls_identity *id, const tls_opts *o, tls_log_fn log, tls_conn **out);
+
 enum tls_result tls_start_opts(const tls_identity *id, const tls_opts *o, tls_log_fn log, tls_conn **out)
 {
+    if (o->quic)
+        return quic_start(id, o, log, out);
     const char *alpn = o->alpn ? o->alpn : "bep/1.0";
     size_t alen = strlen(alpn);
     int err = 0;
@@ -554,9 +578,14 @@ enum tls_result tls_connect_step(tls_conn *c)
     }
 
     ERR_clear_error();
-    int r = SSL_do_handshake(c->ssl);
+    SSL *hs = c->qconn ? c->qconn : c->ssl;
+#ifndef OPENSSL_NO_QUIC
+    if (c->quic)
+        SSL_handle_events(hs);
+#endif
+    int r = SSL_do_handshake(hs);
     if (r != 1) {
-        int e = SSL_get_error(c->ssl, r);
+        int e = SSL_get_error(hs, r);
         if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
             c->hs_want = e;
             return TLS_E_AGAIN;
@@ -571,12 +600,12 @@ enum tls_result tls_connect_step(tls_conn *c)
 
     const unsigned char *proto = NULL;
     unsigned int proto_len = 0;
-    SSL_get0_alpn_selected(c->ssl, &proto, &proto_len);
-    X509 *peer = SSL_get0_peer_certificate(c->ssl);
-    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(c->ssl);
-    c->log("tls: handshake done in %lld ms%s: %s, %s, ALPN %.*s, peer certificate signature %s",
-           (long long)(net_now() - c->t0), c->server ? " (we are the server)" : "", SSL_get_version(c->ssl),
-           SSL_get_cipher_name(c->ssl), proto_len ? (int)proto_len : 6, proto_len ? (const char *)proto : "(none)",
+    SSL_get0_alpn_selected(hs, &proto, &proto_len);
+    X509 *peer = SSL_get0_peer_certificate(hs);
+    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(hs);
+    c->log("%s: handshake done in %lld ms%s: %s, %s, ALPN %.*s, peer certificate signature %s", c->quic ? "quic" : "tls",
+           (long long)(net_now() - c->t0), c->server ? " (we are the server)" : "", SSL_get_version(hs),
+           SSL_get_cipher_name(hs), proto_len ? (int)proto_len : 6, proto_len ? (const char *)proto : "(none)",
            peer ? OBJ_nid2sn(X509_get_signature_nid(peer)) : "(none)");
     if (c->check == TLS_CHECK_NONE) {
         c->stage = ST_UP;
@@ -630,8 +659,17 @@ int tls_socket(const tls_conn *c)
     return c->sb.sock;
 }
 
+int tls_is_quic(const tls_conn *c)
+{
+    return c->quic;
+}
+
+static int quic_want(const tls_conn *c, int want_read, int *sock, int *rd, int *wr);
+
 int tls_want(const tls_conn *c, int want_read, int *sock, int *rd, int *wr)
 {
+    if (c->quic)
+        return quic_want(c, want_read, sock, rd, wr);
     *sock = c->sb.sock;
     *rd = *wr = 0;
     if (c->stage == ST_TCP) {
@@ -748,8 +786,12 @@ enum tls_result tls_queue(tls_conn *c, const void *buf, size_t len)
  * until its last byte had gone. */
 #define TLS_WRITE_CHUNK 16384
 
+static int quic_ready(tls_conn *c);
+
 enum tls_result tls_flush_some(tls_conn *c)
 {
+    if (c->quic && !quic_ready(c))
+        return TLS_OK; /* no stream yet: the bytes wait */
     while (c->out_len > 0) {
         size_t done = 0;
         size_t n = c->w_len ? c->w_len : c->out_len < TLS_WRITE_CHUNK ? c->out_len : TLS_WRITE_CHUNK;
@@ -791,6 +833,13 @@ enum tls_result tls_read_some(tls_conn *c, void *buf, size_t len, size_t *got, i
     *got = 0;
     *closed = 0;
     c->r_want_write = 0;
+    if (c->quic && !quic_ready(c)) {
+        if (c->sb.eof) {
+            *closed = 1;
+            return TLS_E_IO;
+        }
+        return TLS_OK;
+    }
     ERR_clear_error();
     if (SSL_read_ex(c->ssl, buf, len, got) == 1)
         return TLS_OK;
@@ -848,3 +897,516 @@ enum tls_result tls_write(tls_conn *c, const void *buf, size_t len, net_ms deadl
     enum tls_result r = tls_queue(c, buf, len);
     return r == TLS_OK ? tls_flush(c, deadline) : r;
 }
+
+/* ---- QUIC ---- */
+
+/* A UDP socket for QUIC: a client's own, or a listener's, which the
+ * connections it accepted share. STUN answers that arrive on it are
+ * handed to their own function instead of QUIC (stun.h). */
+struct qsock {
+    int sock;
+    int refs;
+    net_addr peer; /* a client's server */
+    tls_quic_stun_fn stun;
+    void *stun_ctx;
+    net_addr last_from;
+};
+
+static void qsock_unref(struct qsock *q)
+{
+    if (q && --q->refs == 0) {
+        net_close(q->sock);
+        free(q);
+    }
+}
+
+struct tls_quic_listener {
+    SSL_CTX *ctx;
+    SSL *lsn;
+    struct qsock *qs;
+    tls_log_fn log;
+    int refs; /* the owner and every accepted connection */
+};
+
+static void listener_unref(struct tls_quic_listener *l)
+{
+    if (!l || --l->refs > 0)
+        return;
+#ifndef OPENSSL_NO_QUIC
+    SSL_free(l->lsn);
+    SSL_CTX_free(l->ctx);
+#endif
+    qsock_unref(l->qs);
+    free(l);
+}
+
+int tls_quic_available(void)
+{
+#ifdef OPENSSL_NO_QUIC
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+#ifdef OPENSSL_NO_QUIC
+
+static enum tls_result quic_start(const tls_identity *id, const tls_opts *o, tls_log_fn log, tls_conn **out)
+{
+    (void)id;
+    (void)log;
+    *out = NULL;
+    if (o->sock >= 0)
+        net_close(o->sock);
+    return TLS_E_INTERNAL;
+}
+static void quic_close(tls_conn *c) { free(c); }
+static int quic_want(const tls_conn *c, int want_read, int *sock, int *rd, int *wr)
+{
+    (void)c;
+    (void)want_read;
+    *sock = -1;
+    *rd = *wr = 0;
+    return 0;
+}
+static int quic_ready(tls_conn *c) { (void)c; return 0; }
+net_ms tls_next_event(const tls_conn *c) { (void)c; return net_now() + 3600 * 1000; }
+tls_quic_listener *tls_quic_listen(const tls_identity *id, int family, unsigned port, tls_log_fn log)
+{
+    (void)id;
+    (void)family;
+    (void)port;
+    log("quic: not built in");
+    return NULL;
+}
+int tls_quic_listener_socket(const tls_quic_listener *l) { (void)l; return -1; }
+void tls_quic_listener_step(tls_quic_listener *l) { (void)l; }
+net_ms tls_quic_listener_next_event(const tls_quic_listener *l) { (void)l; return net_now() + 3600 * 1000; }
+tls_conn *tls_quic_accept(tls_quic_listener *l, char from[NET_ADDR_TEXT]) { (void)l; from[0] = 0; return NULL; }
+void tls_quic_set_stun(tls_quic_listener *l, tls_quic_stun_fn fn, void *ctx) { (void)l; (void)fn; (void)ctx; }
+int tls_quic_send_raw(tls_quic_listener *l, const net_addr *to, const void *buf, size_t len)
+{
+    (void)l;
+    (void)to;
+    (void)buf;
+    (void)len;
+    return -1;
+}
+void tls_quic_listener_free(tls_quic_listener *l) { (void)l; }
+
+#else
+
+static int to_bio_addr(BIO_ADDR *ba, const net_addr *a)
+{
+    unsigned short port = htons((unsigned short)a->port);
+    if (a->family == 6)
+        return BIO_ADDR_rawmake(ba, AF_INET6, a->a, 16, port) ? 0 : -1;
+    return BIO_ADDR_rawmake(ba, AF_INET, a->a, 4, port) ? 0 : -1;
+}
+
+static int from_bio_addr(const BIO_ADDR *ba, net_addr *a)
+{
+    size_t len = 0;
+    memset(a, 0, sizeof *a);
+    int fam = BIO_ADDR_family(ba);
+    if (fam != AF_INET && fam != AF_INET6)
+        return -1;
+    if (!BIO_ADDR_rawaddress(ba, NULL, &len) || len > 16 || !BIO_ADDR_rawaddress(ba, a->a, &len))
+        return -1;
+    a->family = fam == AF_INET6 ? 6 : 4;
+    a->port = ntohs(BIO_ADDR_rawport(ba));
+    return 0;
+}
+
+/* STUN (RFC 5389): first two bits 0, the magic cookie at bytes 4..7. */
+static int is_stun(const unsigned char *p, size_t n)
+{
+    return n >= 20 && (p[0] & 0xc0) == 0 && p[4] == 0x21 && p[5] == 0x12 && p[6] == 0xa4 && p[7] == 0x42;
+}
+
+static int qbio_recvmmsg(BIO *b, BIO_MSG *msg, size_t stride, size_t num, uint64_t flags, size_t *done)
+{
+    struct qsock *q = BIO_get_data(b);
+    size_t i = 0;
+    (void)flags;
+    while (i < num) {
+        BIO_MSG *m = (BIO_MSG *)((char *)msg + i * stride);
+        size_t got = 0;
+        net_addr from;
+        int err = 0;
+        enum net_status st = net_udp_recvfrom(q->sock, m->data, m->data_len, &got, &from, &err);
+        /* An error here (an ICMP answer to an earlier datagram, a full
+         * buffer) is like nothing having arrived: QUIC goes on. */
+        if (st != NET_OK)
+            break;
+        if (q->stun && is_stun(m->data, got)) {
+            q->stun(q->stun_ctx, m->data, got, &from);
+            continue;
+        }
+        m->data_len = got;
+        m->flags = 0;
+        q->last_from = from;
+        if (m->peer && to_bio_addr(m->peer, &from) != 0)
+            BIO_ADDR_clear(m->peer);
+        if (m->local)
+            BIO_ADDR_clear(m->local);
+        i++;
+    }
+    *done = i;
+    if (i == 0) {
+        ERR_raise(ERR_LIB_BIO, BIO_R_NON_FATAL);
+        return 0;
+    }
+    return 1;
+}
+
+static int qbio_sendmmsg(BIO *b, BIO_MSG *msg, size_t stride, size_t num, uint64_t flags, size_t *done)
+{
+    struct qsock *q = BIO_get_data(b);
+    size_t i = 0;
+    (void)flags;
+    for (; i < num; i++) {
+        BIO_MSG *m = (BIO_MSG *)((char *)msg + i * stride);
+        net_addr to;
+        int err = 0;
+        if (!m->peer || from_bio_addr(m->peer, &to) != 0)
+            to = q->peer;
+        enum net_status st = net_udp_send(q->sock, &to, m->data, m->data_len, &err);
+        if (st == NET_AGAIN)
+            break;
+        /* Any other failure (on AROS a full send buffer is ENOBUFS, not
+         * EWOULDBLOCK) loses this datagram, as the network may: QUIC
+         * sends it again. Treated as fatal it would end the connection. */
+        (void)st;
+    }
+    *done = i;
+    if (i == 0 && num > 0) {
+        ERR_raise(ERR_LIB_BIO, BIO_R_NON_FATAL);
+        return 0;
+    }
+    return 1;
+}
+
+static long qbio_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    struct qsock *q = BIO_get_data(b);
+    (void)num;
+    switch (cmd) {
+    case BIO_CTRL_DGRAM_GET_EFFECTIVE_CAPS:
+    case BIO_CTRL_DGRAM_GET_CAPS:
+        return BIO_DGRAM_CAP_HANDLES_DST_ADDR | BIO_DGRAM_CAP_PROVIDES_SRC_ADDR;
+    case BIO_CTRL_DGRAM_SET_CAPS:
+    case BIO_CTRL_FLUSH:
+        return 1;
+    case BIO_CTRL_DGRAM_GET_PEER:
+    case BIO_CTRL_DGRAM_DETECT_PEER_ADDR:
+        if (q && q->peer.family && ptr)
+            return to_bio_addr(ptr, &q->peer) == 0;
+        return 0;
+    case BIO_CTRL_DGRAM_GET_MTU:
+        return 1452;
+    default:
+        return 0;
+    }
+}
+
+static int qbio_create(BIO *b)
+{
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+static BIO_METHOD *qbio_method(void)
+{
+    static BIO_METHOD *m;
+    if (!m) {
+        m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "aros-syncthing quic datagrams");
+        if (m && (!BIO_meth_set_sendmmsg(m, qbio_sendmmsg) || !BIO_meth_set_recvmmsg(m, qbio_recvmmsg)
+                  || !BIO_meth_set_ctrl(m, qbio_ctrl) || !BIO_meth_set_create(m, qbio_create))) {
+            BIO_meth_free(m);
+            m = NULL;
+        }
+    }
+    return m;
+}
+
+static BIO *qbio_new(struct qsock *q)
+{
+    BIO *b = qbio_method() ? BIO_new(qbio_method()) : NULL;
+    if (b)
+        BIO_set_data(b, q);
+    return b;
+}
+
+static const unsigned char bep_alpn[] = "\x07" "bep/1.0";
+
+static int quic_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
+                            unsigned int inlen, void *arg)
+{
+    (void)ssl;
+    (void)arg;
+    unsigned char *sel = NULL;
+    if (SSL_select_next_proto(&sel, outlen, bep_alpn, sizeof bep_alpn - 1, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
+        *out = sel;
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static net_ms event_time(SSL *s)
+{
+    struct timeval tv;
+    int infinite = 1;
+    if (!s || !SSL_get_event_timeout(s, &tv, &infinite) || infinite)
+        return net_now() + 3600 * 1000;
+    return net_now() + (net_ms)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+net_ms tls_next_event(const tls_conn *c)
+{
+    if (!c->quic)
+        return net_now() + 3600 * 1000;
+    return event_time(c->qconn ? c->qconn : c->ssl);
+}
+
+static enum tls_result quic_start(const tls_identity *id, const tls_opts *o, tls_log_fn log, tls_conn **out)
+{
+    int err = 0;
+    BIO *bio = NULL;
+    BIO_ADDR *pa = NULL;
+    *out = NULL;
+    tls_conn *c = calloc(1, sizeof *c);
+    struct qsock *q = calloc(1, sizeof *q);
+    if (!c || !q || o->sock >= 0 || o->server || !o->ip || net_addr_set(&q->peer, o->ip, o->port) != 0) {
+        free(c);
+        free(q);
+        if (o->sock >= 0)
+            net_close(o->sock);
+        return TLS_E_INTERNAL;
+    }
+    q->refs = 1;
+    if (net_udp_bind(q->peer.family, 0, &q->sock, &err) != NET_OK) {
+        log("quic: no UDP socket (error %d)", err);
+        free(c);
+        free(q);
+        return TLS_E_CONNECT;
+    }
+    c->quic = 1;
+    c->qs = q;
+    c->sb.sock = q->sock;
+    c->log = log;
+    c->check = o->check;
+    c->alpn[0] = 7;
+    memcpy(c->alpn + 1, "bep/1.0", 7);
+    if (o->check == TLS_CHECK_PIN)
+        memcpy(c->expected, o->expected, DEVID_BYTES);
+    snprintf(c->ip, sizeof c->ip, "%s", o->ip);
+    c->port = o->port;
+    c->t0 = net_now();
+    c->stage = ST_HANDSHAKE;
+    if (!(c->ctx = SSL_CTX_new(OSSL_QUIC_client_method())) || SSL_CTX_set_alpn_protos(c->ctx, bep_alpn, 8) != 0
+        || SSL_CTX_use_certificate(c->ctx, id->cert) != 1 || SSL_CTX_use_PrivateKey(c->ctx, id->key) != 1
+        || !(c->ssl = SSL_new(c->ctx)) || !(bio = qbio_new(q)) || !(pa = BIO_ADDR_new())
+        || to_bio_addr(pa, &q->peer) != 0) {
+        log_ssl_errors(log, "quic: setup");
+        BIO_free(bio);
+        BIO_ADDR_free(pa);
+        quic_close(c);
+        return TLS_E_INTERNAL;
+    }
+    SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, accept_any_chain);
+    SSL_set_verify(c->ssl, SSL_VERIFY_PEER, accept_any_chain);
+    SSL_set_bio(c->ssl, bio, bio);
+    if (!SSL_set1_initial_peer_addr(c->ssl, pa) || !SSL_set_blocking_mode(c->ssl, 0)
+        || !SSL_set_default_stream_mode(c->ssl, SSL_DEFAULT_STREAM_MODE_AUTO_BIDI)) {
+        log_ssl_errors(log, "quic: setup");
+        BIO_ADDR_free(pa);
+        quic_close(c);
+        return TLS_E_INTERNAL;
+    }
+    BIO_ADDR_free(pa);
+    SSL_set_mode(c->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    SSL_set_connect_state(c->ssl);
+    log("quic: connecting to %s port %u", c->ip, c->port);
+    *out = c;
+    return TLS_OK;
+}
+
+static void quic_close(tls_conn *c)
+{
+    SSL *conn = c->qconn ? c->qconn : c->ssl;
+    if (conn && !c->sb.eof && c->stage == ST_UP) {
+        SSL_SHUTDOWN_EX_ARGS args;
+        memset(&args, 0, sizeof args);
+        SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_NO_BLOCK, &args, sizeof args);
+        SSL_handle_events(conn);
+    }
+    ERR_clear_error();
+    if (c->qconn) {
+        SSL_free(c->ssl); /* the stream, if any */
+        SSL_free(c->qconn);
+    } else {
+        SSL_free(c->ssl);
+    }
+    SSL_CTX_free(c->ctx);
+    listener_unref(c->ql);
+    if (!c->ql)
+        qsock_unref(c->qs);
+    free(c->out);
+    free(c);
+}
+
+/* The stream the BEP bytes go over: a server takes the one the client
+ * opened (with its first bytes, the Hello). Moves QUIC on in any case. */
+static int quic_ready(tls_conn *c)
+{
+    SSL *conn = c->qconn ? c->qconn : c->ssl;
+    SSL_handle_events(conn);
+    if (c->ssl)
+        return 1;
+    c->ssl = SSL_accept_stream(c->qconn, SSL_ACCEPT_STREAM_NO_BLOCK);
+    if (c->ssl) {
+        SSL_set_mode(c->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        c->log("quic: the peer opened its stream");
+        return 1;
+    }
+    if (SSL_get_shutdown(c->qconn) & (SSL_RECEIVED_SHUTDOWN | SSL_SENT_SHUTDOWN))
+        c->sb.eof = 1;
+    ERR_clear_error();
+    return 0;
+}
+
+static int quic_want(const tls_conn *c, int want_read, int *sock, int *rd, int *wr)
+{
+    SSL *conn = c->qconn ? c->qconn : c->ssl;
+    *sock = c->qs ? c->qs->sock : -1;
+    if (want_read && c->ssl && SSL_has_pending(c->ssl))
+        return 1;
+    *rd = 1; /* datagrams can arrive at any time */
+    *wr = conn && SSL_net_write_desired(conn);
+    return 0;
+}
+
+tls_quic_listener *tls_quic_listen(const tls_identity *id, int family, unsigned port, tls_log_fn log)
+{
+    int err = 0;
+    BIO *bio = NULL;
+    tls_quic_listener *l = calloc(1, sizeof *l);
+    struct qsock *q = calloc(1, sizeof *q);
+    if (!l || !q) {
+        free(l);
+        free(q);
+        return NULL;
+    }
+    q->refs = 1;
+    l->qs = q;
+    l->log = log;
+    l->refs = 1;
+    if (net_udp_bind(family, port, &q->sock, &err) != NET_OK) {
+        log("quic: cannot listen on UDP %u%s (error %d)", port, family == 6 ? " over IPv6" : "", err);
+        free(q);
+        free(l);
+        return NULL;
+    }
+    if (!(l->ctx = SSL_CTX_new(OSSL_QUIC_server_method())) || SSL_CTX_use_certificate(l->ctx, id->cert) != 1
+        || SSL_CTX_use_PrivateKey(l->ctx, id->key) != 1 || !(l->lsn = SSL_new_listener(l->ctx, 0))
+        || !(bio = qbio_new(q))) {
+        log_ssl_errors(log, "quic: listener setup");
+        BIO_free(bio);
+        listener_unref(l);
+        return NULL;
+    }
+    SSL_CTX_set_alpn_select_cb(l->ctx, quic_alpn_select, NULL);
+    SSL_CTX_set_verify(l->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, accept_any_chain);
+    SSL_CTX_set_num_tickets(l->ctx, 0);
+    SSL_set_bio(l->lsn, bio, bio);
+    if (!SSL_set_blocking_mode(l->lsn, 0) || !SSL_listen(l->lsn)) {
+        log_ssl_errors(log, "quic: listen");
+        listener_unref(l);
+        return NULL;
+    }
+    log("quic: waiting for connections on UDP %u%s", port, family == 6 ? " over IPv6" : "");
+    return l;
+}
+
+int tls_quic_listener_socket(const tls_quic_listener *l)
+{
+    return l ? l->qs->sock : -1;
+}
+
+void tls_quic_listener_step(tls_quic_listener *l)
+{
+    if (l) {
+        SSL_handle_events(l->lsn);
+        ERR_clear_error();
+    }
+}
+
+net_ms tls_quic_listener_next_event(const tls_quic_listener *l)
+{
+    return l ? event_time(l->lsn) : net_now() + 3600 * 1000;
+}
+
+tls_conn *tls_quic_accept(tls_quic_listener *l, char from[NET_ADDR_TEXT])
+{
+    from[0] = 0;
+    if (!l)
+        return NULL;
+    SSL *conn = SSL_accept_connection(l->lsn, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+    ERR_clear_error();
+    if (!conn)
+        return NULL;
+    tls_conn *c = calloc(1, sizeof *c);
+    if (!c) {
+        SSL_free(conn);
+        return NULL;
+    }
+#if OPENSSL_VERSION_MAJOR >= 4
+    BIO_ADDR *pa = BIO_ADDR_new();
+    net_addr peer;
+    if (pa && SSL_get_peer_addr(conn, pa) && from_bio_addr(pa, &peer) == 0)
+        net_addr_text(&peer, from);
+    BIO_ADDR_free(pa);
+#else
+    net_addr_text(&l->qs->last_from, from); /* the sender of the latest datagram: close enough for the log */
+#endif
+    SSL_set_blocking_mode(conn, 0);
+    SSL_set_default_stream_mode(conn, SSL_DEFAULT_STREAM_MODE_NONE);
+    SSL_set_incoming_stream_policy(conn, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
+    c->quic = 1;
+    c->server = 1;
+    c->qconn = conn;
+    c->qs = l->qs;
+    c->ql = l;
+    l->refs++;
+    c->sb.sock = l->qs->sock;
+    c->log = l->log;
+    c->check = TLS_CHECK_DEVICE;
+    c->alpn[0] = 7;
+    memcpy(c->alpn + 1, "bep/1.0", 7);
+    snprintf(c->ip, sizeof c->ip, "%s", from);
+    c->t0 = net_now();
+    c->stage = ST_HANDSHAKE;
+    return c;
+}
+
+void tls_quic_set_stun(tls_quic_listener *l, tls_quic_stun_fn fn, void *ctx)
+{
+    if (l) {
+        l->qs->stun = fn;
+        l->qs->stun_ctx = ctx;
+    }
+}
+
+int tls_quic_send_raw(tls_quic_listener *l, const net_addr *to, const void *buf, size_t len)
+{
+    int err = 0;
+    return l && net_udp_send(l->qs->sock, to, buf, len, &err) == NET_OK ? 0 : -1;
+}
+
+void tls_quic_listener_free(tls_quic_listener *l)
+{
+    listener_unref(l);
+}
+
+#endif

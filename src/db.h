@@ -30,7 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DB_MAX_ENTRIES 20000
+#define DB_MAX_ENTRIES 100000
 /* The disk date was within the file system's date resolution of the
  * scan, or a served block did not match: hash on the next scan whatever
  * size and date say. */
@@ -53,11 +53,16 @@ typedef struct {
     size_t n, cap;
     size_t *slot; /* open-addressing name index: entry position + 1, 0 empty */
     size_t slots;
+    unsigned long gen; /* changes with every entry put or removed and every sequence taken */
 } db;
 
 typedef struct {
     const char *folder_id, *dest;
     const unsigned char *peer_id, *device_id;
+    /* The file keeps the peer's entries (tw.c): index and sequence are
+     * the peer's, and entries of any type are taken (a symbolic link the
+     * peer announces is kept as it was announced). */
+    int peer_entries;
 } db_binding;
 
 /* 1: no state file; 0: loaded; 2: a format 1 (receive-only) state is
@@ -65,6 +70,18 @@ typedef struct {
  * but rejected (why). */
 int db_load(const char *path, const db_binding *b, db *out, char *why, size_t why_len);
 int db_save(const char *path, const db_binding *b, const db *d, char *why, size_t why_len);
+
+/* The same in pieces (tw.c writes large states between other work):
+ * begin writes the header to <path>.tmp; each step adds up to `entries`
+ * entries and returns 0 (more to come), 1 (done: the file is in place),
+ * -1 (failed: why) or -2 (the records changed since begin: nothing
+ * written, start again). 1, -1 and -2 free the saver. The fields of
+ * entries that change without a put (disk fields, flags) are the
+ * caller's to watch. */
+typedef struct db_saver db_saver;
+db_saver *db_save_begin(const char *path, const db_binding *b, const db *d, char *why, size_t why_len);
+int db_save_step(db_saver *s, const db *d, size_t entries, char *why, size_t why_len);
+void db_save_abort(db_saver *s);
 
 db_entry *db_find(db *d, const char *name);
 /* Copies f in; replaces an entry of the same name (its disk fields and

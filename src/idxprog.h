@@ -42,12 +42,17 @@ typedef struct {
     long messages;    /* Index/IndexUpdate messages for the folder */
     int complete;     /* everything up to target has arrived */
     int updates;      /* IndexUpdates beyond target, received once complete */
+    int64_t base;     /* > 0: the index goes on from this sequence (idxprog_resume) */
 } idxprog;
 
 /* From the peer's ClusterConfig: the peer's max_sequence and index ID for
  * the folder. The first sets the target; a later one with another index ID
  * returns IDX_RESET. */
 int idxprog_cc(idxprog *p, int64_t max_sequence, uint64_t index_id);
+/* The peer sends only what follows base (we named that sequence of its
+ * index in our ClusterConfig): its first message is an IndexUpdate whose
+ * prev_sequence is base, and everything up to base counts as received. */
+void idxprog_resume(idxprog *p, int64_t base);
 /* idxprog_cc without an index ID (tests). */
 void idxprog_target(idxprog *p, int64_t max_sequence);
 

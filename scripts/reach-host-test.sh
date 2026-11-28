@@ -6,7 +6,7 @@
 #
 #   r1  a device connects to us (it has our address, we have none of
 #       its): files go both ways; STATUS says via=incoming
-#   r2  a device that is not in the configuration connects: turned away,
+#   r2  a device that is not in the configuration connects: its Hello read for its name, turned away,
 #       named in STATUS (unknown=)
 #   r3  a device reachable only through a relay: found through global
 #       discovery (its relay address), reached through the relay, files
@@ -156,6 +156,8 @@ listen 22175
 global-discovery off
 relays off
 local-announce off
+upnp off
+quic off
 
 device alpha
   id $A
@@ -186,10 +188,12 @@ converge r1-changes 30 a
 grep -q 'tls: handshake done in [0-9]* ms (we are the server): TLSv1.3' "$LOG" || fail "r1: no server-side handshake in the log"
 echo "  r1: the device connected to us; files both ways"
 
-status_has 60 "unknown=$C@127.0.0.1\$"
-grep -q "listen: device $C at 127.0.0.1 is not in the configuration; connection closed" "$LOG" || fail "r2: no log line"
+status_has 60 "unknown=$C@127.0.0.1 "
+grep -q "listen: device $C at 127.0.0.1 is not in the configuration; waiting for its name" "$LOG" || fail "r2: no log line"
+status_has 30 "^asking $C from=127.0.0.1 ago=[0-9]* name=..*\$"
+grep -q "listen: device $C at 127.0.0.1, not in the configuration, calls itself \"" "$LOG" || fail "r2: its name was not read"
 [ -z "$(ls -A "$W/local-c")" ] || [ "$(ls "$W/local-c")" = here-c.txt ] || fail "r2: something arrived from the unknown device"
-echo "  r2: a device not in the configuration was turned away and named in STATUS"
+echo "  r2: a device not in the configuration was turned away, its name read from its Hello, listed as asking"
 status_has 5 '^device beta waiting sessions=0 retry=0 last=NO_ADDRESS address=- via=- addresses=0$'
 stop_engine
 grep -q 'RESULT PASS STOPPED' "$LOG" || fail "run 1 did not end with a clean stop"
@@ -202,6 +206,8 @@ listen off
 global-discovery on
 relays on
 local-announce off
+upnp off
+quic off
 discovery-server https://127.0.0.1:22174/
 relay $RELAY
 
@@ -224,7 +230,7 @@ CONF
 "$BIN" --log-max 8000000 "$LOG" engine "$W/id" "$W/engine.conf" > "$W/console2.txt" 2>&1 &
 EPID=$!
 
-status_has 30 "^network listen=- relay=relay://$H:22173/?id=$RID announced=yes unknown=-\$"
+status_has 30 "^network listen=- relay=relay://$H:22173/?id=$RID announced=yes unknown=- ipv6=- upnp=- quic=-\$"
 echo "  r4: joined the relay and announced it"
 # C looks us up, now that we are announced (an earlier "not found" is
 # kept by Syncthing for as long as the server says). Syncthing looks up

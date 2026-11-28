@@ -75,6 +75,7 @@ static db_entry *add(db *d, finfo *f)
     if ((d->n + 1) * 2 > d->slots && reindex(d, d->n + 1) != 0)
         return NULL;
     db_entry *e = &d->e[d->n];
+    d->gen++;
     memset(e, 0, sizeof *e);
     e->f = *f;
     memset(f, 0, sizeof *f);
@@ -92,6 +93,7 @@ db_entry *db_put(db *d, const finfo *f)
         return NULL;
     db_entry *e = db_find(d, f->name);
     if (e) {
+        d->gen++;
         finfo_free(&e->f);
         e->f = c;
         e->disk_size = e->disk_mtime_s = 0;
@@ -109,6 +111,7 @@ void db_remove(db *d, const char *name)
     db_entry *e = db_find(d, name);
     if (!e)
         return;
+    d->gen++;
     finfo_free(&e->f);
     *e = d->e[--d->n];
     reindex(d, d->n); /* rare: deletions are applied one by one */
@@ -116,6 +119,7 @@ void db_remove(db *d, const char *name)
 
 int64_t db_next_sequence(db *d)
 {
+    d->gen++;
     return ++d->sequence;
 }
 
@@ -267,7 +271,8 @@ static int parse(char *buf, size_t len, const db_binding *b, db *out, char *why,
             why_set(why, why_len, "bad disk fields");
             return -1;
         }
-        if ((f.type != BEP_FILE && f.type != BEP_DIRECTORY) || f.sequence < 1 || f.sequence > out->sequence
+        if ((!b->peer_entries && f.type != BEP_FILE && f.type != BEP_DIRECTORY) || f.sequence < 1
+            || f.sequence > out->sequence
             || f.version.n == 0) {
             finfo_free(&f);
             why_set(why, why_len, "entry with an unknown type, a sequence out of range or no version");
@@ -325,42 +330,120 @@ int db_load(const char *path, const db_binding *b, db *out, char *why, size_t wh
     return rc;
 }
 
+static void put_header(pb_writer *m, const db_binding *b, const db *d)
+{
+    char text[DEVID_TEXT_SIZE], num[96];
+    stfile_put_str(m, MAGIC "\nfolder ");
+    stfile_put_hex(m, (const unsigned char *)b->folder_id, strlen(b->folder_id));
+    stfile_put_str(m, "\ndest ");
+    stfile_put_hex(m, (const unsigned char *)b->dest, strlen(b->dest));
+    devid_format(b->peer_id, text);
+    stfile_put_str(m, "\npeer ");
+    stfile_put_str(m, text);
+    devid_format(b->device_id, text);
+    stfile_put_str(m, "\ndevice ");
+    stfile_put_str(m, text);
+    snprintf(num, sizeof num, "\nindex %016llx\nsequence %lld\npeerindex %016llx %lld\ncount %lu\n",
+             (unsigned long long)d->index_id, (long long)d->sequence, (unsigned long long)d->peer_index_id,
+             (long long)d->peer_sequence, (unsigned long)d->n);
+    stfile_put_str(m, num);
+}
+
+/* One entry line into m; -1 when it cannot be encoded. fi is scratch. */
+static int put_entry(pb_writer *m, pb_writer *fi, const db_entry *e)
+{
+    char num[96];
+    fi->len = 0;
+    if (finfo_encode(fi, &e->f) != 0)
+        return -1;
+    stfile_put_str(m, "entry ");
+    stfile_put_hex(m, fi->data, fi->len);
+    snprintf(num, sizeof num, " %lld %lld %ld %u\n", (long long)e->disk_size, (long long)e->disk_mtime_s,
+             (long)e->disk_mtime_ns, e->flags);
+    stfile_put_str(m, num);
+    return 0;
+}
+
 int db_save(const char *path, const db_binding *b, const db *d, char *why, size_t why_len)
 {
     pb_writer m;
     pb_writer_init(&m, STFILE_MAX);
-    char text[DEVID_TEXT_SIZE], num[96];
-    stfile_put_str(&m, MAGIC "\nfolder ");
-    stfile_put_hex(&m, (const unsigned char *)b->folder_id, strlen(b->folder_id));
-    stfile_put_str(&m, "\ndest ");
-    stfile_put_hex(&m, (const unsigned char *)b->dest, strlen(b->dest));
-    devid_format(b->peer_id, text);
-    stfile_put_str(&m, "\npeer ");
-    stfile_put_str(&m, text);
-    devid_format(b->device_id, text);
-    stfile_put_str(&m, "\ndevice ");
-    stfile_put_str(&m, text);
-    snprintf(num, sizeof num, "\nindex %016llx\nsequence %lld\npeerindex %016llx %lld\ncount %lu\n",
-             (unsigned long long)d->index_id, (long long)d->sequence, (unsigned long long)d->peer_index_id,
-             (long long)d->peer_sequence, (unsigned long)d->n);
-    stfile_put_str(&m, num);
+    put_header(&m, b, d);
     pb_writer fi;
     pb_writer_init(&fi, STFILE_MAX);
-    for (size_t i = 0; i < d->n && !m.error; i++) {
-        const db_entry *e = &d->e[i];
-        fi.len = 0;
-        if (finfo_encode(&fi, &e->f) != 0) {
+    for (size_t i = 0; i < d->n && !m.error; i++)
+        if (put_entry(&m, &fi, &d->e[i]) != 0)
             m.error = 1;
-            break;
-        }
-        stfile_put_str(&m, "entry ");
-        stfile_put_hex(&m, fi.data, fi.len);
-        snprintf(num, sizeof num, " %lld %lld %ld %u\n", (long long)e->disk_size, (long long)e->disk_mtime_s,
-                 (long)e->disk_mtime_ns, e->flags);
-        stfile_put_str(&m, num);
-    }
     pb_writer_free(&fi);
     int rc = stfile_write(path, &m, why, why_len);
     pb_writer_free(&m);
     return rc;
+}
+
+struct db_saver {
+    stfile_out *out;
+    size_t i, n;
+    unsigned long gen;
+};
+
+db_saver *db_save_begin(const char *path, const db_binding *b, const db *d, char *why, size_t why_len)
+{
+    db_saver *s = calloc(1, sizeof *s);
+    if (!s) {
+        snprintf(why, why_len, "out of memory");
+        return NULL;
+    }
+    if (!(s->out = stfile_out_open(path, why, why_len))) {
+        free(s);
+        return NULL;
+    }
+    pb_writer m;
+    pb_writer_init(&m, 4096);
+    put_header(&m, b, d);
+    int bad = m.error || stfile_out_put(s->out, m.data, m.len) != 0;
+    pb_writer_free(&m);
+    if (bad) {
+        snprintf(why, why_len, "cannot write the state header");
+        db_save_abort(s);
+        return NULL;
+    }
+    s->n = d->n;
+    s->gen = d->gen;
+    return s;
+}
+
+int db_save_step(db_saver *s, const db *d, size_t entries, char *why, size_t why_len)
+{
+    if (d->gen != s->gen || d->n != s->n) {
+        snprintf(why, why_len, "the records changed during the write");
+        db_save_abort(s);
+        return -2;
+    }
+    pb_writer m, fi;
+    pb_writer_init(&m, STFILE_MAX);
+    pb_writer_init(&fi, STFILE_MAX);
+    int bad = 0;
+    for (size_t k = 0; k < entries && s->i < s->n && !bad; k++, s->i++)
+        bad = put_entry(&m, &fi, &d->e[s->i]) != 0;
+    bad = bad || m.error || stfile_out_put(s->out, m.data, m.len) != 0;
+    pb_writer_free(&m);
+    pb_writer_free(&fi);
+    if (bad) {
+        snprintf(why, why_len, "writing the state failed (too large, out of memory or disk full)");
+        db_save_abort(s);
+        return -1;
+    }
+    if (s->i < s->n)
+        return 0;
+    int rc = stfile_out_finish(s->out, why, why_len);
+    free(s);
+    return rc == 0 ? 1 : -1;
+}
+
+void db_save_abort(db_saver *s)
+{
+    if (!s)
+        return;
+    stfile_out_abort(s->out);
+    free(s);
 }

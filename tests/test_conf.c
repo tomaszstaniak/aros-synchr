@@ -85,8 +85,15 @@ int main(void)
     }
 
 #define DEV "device d\nid " ID_A "\naddress 1.2.3.4:5\n"
-    refused("", "no folder");
-    refused(DEV, "no folder");
+    /* No folder, or nothing at all: accepted (the engine waits for devices). */
+    CHECK(conf_parse("", &c, why, sizeof why) == 0 && c.ndevices == 0 && c.nfolders == 0 && strcmp(c.name, "aros") == 0,
+          "an empty file refused: %s", why);
+    conf_free(&c);
+    CHECK(conf_parse(DEV, &c, why, sizeof why) == 0 && c.ndevices == 1 && c.nfolders == 0, "devices only refused: %s", why);
+    conf_free(&c);
+    refused("ignore-device NOT-AN-ID\n", "line 1");
+    refused(DEV "folder f\npath /x\nwith d\nignore-folder g\n", "line 7");
+    refused("ignore-folder g\n", "line 1");
     refused(DEV "folder f\npath /x\n", "names no device");
     refused(DEV "folder f\nwith d\n", "no path");
     refused(DEV "folder f\npath /x\nwith e\n", "not defined");
@@ -105,6 +112,13 @@ int main(void)
     refused("device d\nid " ID_A "\naddress example.org:22000\n", "line 3");
     refused("device d\nid " ID_A "\naddress 1.2.3.4:70000\n", "line 3");
     refused("device d\nid " ID_A "\naddress 1.2.3.4:5 x\n", "line 3");
+    refused("device d\nid " ID_A "\naddress [::1]\n", "line 3");
+    refused("device d\nid " ID_A "\naddress [::]:22000\n", "line 3");
+    refused("device d\nid " ID_A "\naddress [1:::2]:22000\n", "line 3");
+    refused("device d\nid " ID_A "\naddress ::1:22000\n", "line 3");
+    CHECK(conf_parse("device d\nid " ID_A "\naddress [2001:DB8::1]:22001\n", &c, why, sizeof why) == 0
+          && strcmp(c.devices[0].ip, "2001:DB8::1") == 0 && c.devices[0].port == 22001, "IPv6 address refused: %s", why);
+    conf_free(&c);
     refused(DEV "folder f\npath /x\nwith d\nrescan 0\n", "line 7");
     refused(DEV "folder f\npath /x\nwith d\nrescan 60s\n", "line 7");
     refused(DEV "folder f\npath /x\nwith d\ncolour blue\n", "line 7: \"colour\"");
@@ -144,6 +158,22 @@ int main(void)
         conf_free(&a);
         conf_free(&b);
         conf_allow_no_folder = 0;
+
+        /* Ignored devices and folders: written and read back. */
+        CHECK(conf_parse("ignore-device " ID_B "\n" DEV "ignore-folder photos\nignore-folder music\n"
+                         "ignore-device " ID_B "\n", &a, why, sizeof why) == 0, "ignore: source parses (%s)", why);
+        CHECK(a.nignored == 1 && a.devices[0].nignored_folders == 2, "ignore: a device given twice counts once");
+        CHECK(conf_save(path, &a, why, sizeof why) == 0 && conf_load(path, &b, why, sizeof why) == 0,
+              "ignore: written and read back (%s)", why);
+        {
+            unsigned char idb[DEVID_BYTES];
+            CHECK(devid_parse(ID_B, idb) == 0 && conf_device_ignored(&b, idb), "ignore: device read back");
+            CHECK(b.ndevices == 1 && conf_folder_ignored(&b.devices[0], "photos")
+                  && conf_folder_ignored(&b.devices[0], "music") && !conf_folder_ignored(&b.devices[0], "docs"),
+                  "ignore: folders read back");
+        }
+        conf_free(&a);
+        conf_free(&b);
 
         /* A dynamic address is written as the word and read back as such;
          * half an address is refused. */

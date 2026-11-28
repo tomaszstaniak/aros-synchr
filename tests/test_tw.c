@@ -159,7 +159,7 @@ static tw *open_engine(const char **prep)
         exit(2);
     }
     tw_config c = { "tw-test", root, state, peer_id, my_id, st, tlog, NULL, fake_send, NULL, rescan_seconds,
-                    hash_policy, slice_ms, NULL, 0 };
+                    hash_policy, slice_ms, NULL, 0, NULL };
     tw *t = tw_new(&c);
     tw_attach(t);
     *prep = tw_prepare(t);
@@ -203,7 +203,7 @@ static db load_state(void)
 {
     db d;
     char why[300];
-    db_binding b = { "tw-test", root, peer_id, my_id };
+    db_binding b = { "tw-test", root, peer_id, my_id, 0 };
     if (db_load(state, &b, &d, why, sizeof why) != 0)
         memset(&d, 0, sizeof d);
     return d;

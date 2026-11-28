@@ -23,6 +23,17 @@ int stfile_read(const char *path, char **buf, size_t *len, char *why, size_t why
  * <path>, as described above. 0, or -1 (why; the previous file is kept). */
 int stfile_write(const char *path, const pb_writer *body, char *why, size_t why_len);
 
+/* The same in pieces, for a caller that does other work in between:
+ * the body is written to <path>.tmp as it is given, the checksum taken
+ * on the way; finish adds the end line and puts the file in place (0, or
+ * -1 with why). finish and abort free the writer; abort leaves <path>
+ * as it was. */
+typedef struct stfile_out stfile_out;
+stfile_out *stfile_out_open(const char *path, char *why, size_t why_len);
+int stfile_out_put(stfile_out *o, const void *data, size_t len);
+int stfile_out_finish(stfile_out *o, char *why, size_t why_len);
+void stfile_out_abort(stfile_out *o);
+
 /* Takes the next '\n'-terminated line (the '\n' replaced by NUL); NULL at
  * the end. */
 char *stfile_line(char **p, char *end, size_t *len);

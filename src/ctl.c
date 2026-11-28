@@ -1,11 +1,13 @@
 #include "ctl.h"
 
 #include "reach.h"
+#include "version.h"
 
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static void add(char *out, size_t n, size_t *o, const char *fmt, ...)
 {
@@ -58,7 +60,7 @@ int ctl_command(const ctl_context *c, const char *line, char *out, size_t n)
     out[0] = 0;
 
     if ((arg = word(buf, "VERSION")) != NULL && !*arg) {
-        snprintf(out, n, "aros-syncthing 0.0.1 control %d", CTL_VERSION);
+        snprintf(out, n, "synchr " SYNCHR_VERSION " control %d", CTL_VERSION);
         return 0;
     }
     if ((arg = word(buf, "STATUS")) != NULL && !*arg) {
@@ -80,6 +82,21 @@ int ctl_command(const ctl_context *c, const char *line, char *out, size_t n)
                 add(out, n, &o, "folder %s %s device=%s why=%s received=%ld deleted=%ld conflicts=%ld held=%ld "
                     "failed=%ld in=%lld out=%lld\n", fs.id, fs.state, dash(ls.name), dash(fs.why), fs.received,
                     fs.deleted, fs.conflicts, fs.held, fs.failed, fs.bytes_in, fs.bytes_out);
+            }
+        }
+        long long wall = (long long)time(NULL);
+        for (size_t i = 0; i < reach_pending_count(c->net); i++) {
+            const reach_pending *p = reach_pending_get(c->net, i);
+            char id[DEVID_TEXT_SIZE];
+            devid_format(p->id, id);
+            add(out, n, &o, "asking %s from=%s ago=%lld name=%s\n", id, dash(p->from), wall - p->seen, p->name);
+        }
+        for (size_t i = 0; i < c->nlinks; i++) {
+            link_status ls;
+            link_get_status(c->links[i], now, &ls);
+            for (size_t k = 0; k < link_offered_count(c->links[i]); k++) {
+                const link_offered *f = link_offered_get(c->links[i], k);
+                add(out, n, &o, "offered %s device=%s label=%s\n", f->id, dash(ls.name), f->label);
             }
         }
         if (o > 0 && o < n)

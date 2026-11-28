@@ -27,7 +27,7 @@ static int failures, checks;
 
 static char path[700];
 static unsigned char peer[DEVID_BYTES], me[DEVID_BYTES], other[DEVID_BYTES];
-static db_binding bind = { "aros-demo", "SYS:dest", peer, me };
+static db_binding bind = { "aros-demo", "SYS:dest", peer, me, 0 };
 
 static finfo file_entry(const char *name, int64_t seq, const char *vec)
 {
@@ -229,6 +229,58 @@ int main(int argc, char **argv)
     CHECK(big.n == 2000 && e && e->f.sequence == 9999 && db_find(&big, "f0001") == e, "put replaces by name");
     finfo_free(&again);
     db_free(&big);
+
+    /* The write in pieces gives the same file as the write at once; a
+     * change during it stops it with nothing replaced. */
+    {
+        db w;
+        memset(&w, 0, sizeof w);
+        w.index_id = 0x1234;
+        for (int i = 1; i <= 1234; i++) {
+            char name[16];
+            snprintf(name, sizeof name, "w%04d", i);
+            finfo f = file_entry(name, i, "1:2");
+            db_put(&w, &f);
+            finfo_free(&f);
+            db_next_sequence(&w);
+        }
+        char whole[300], parts[300];
+        snprintf(whole, sizeof whole, "%s.whole", path);
+        snprintf(parts, sizeof parts, "%s.parts", path);
+        CHECK(db_save(whole, &bind, &w, why, sizeof why) == 0, "save whole: %s", why);
+        db_saver *sv = db_save_begin(parts, &bind, &w, why, sizeof why);
+        int r = 0, steps = 0;
+        while (sv && (r = db_save_step(sv, &w, 100, why, sizeof why)) == 0)
+            steps++;
+        CHECK(sv && r == 1 && steps == 12, "save in pieces: r %d after %d steps (%s)", r, steps, why);
+        FILE *a = fopen(whole, "rb"), *b = fopen(parts, "rb");
+        int same = a && b;
+        while (same) {
+            int ca = fgetc(a), cb = fgetc(b);
+            same = ca == cb;
+            if (ca == EOF || cb == EOF)
+                break;
+        }
+        if (a)
+            fclose(a);
+        if (b)
+            fclose(b);
+        CHECK(same, "the file written in pieces differs from the one written at once");
+        db back;
+        CHECK(db_load(parts, &bind, &back, why, sizeof why) == 0 && back.n == 1234, "read back: %s", why);
+        db_free(&back);
+        sv = db_save_begin(parts, &bind, &w, why, sizeof why);
+        CHECK(sv && db_save_step(sv, &w, 100, why, sizeof why) == 0, "first piece");
+        finfo f = file_entry("w-new", 2000, "1:3");
+        db_put(&w, &f);
+        finfo_free(&f);
+        CHECK(db_save_step(sv, &w, 100, why, sizeof why) == -2, "a change during the write not noticed");
+        CHECK(db_load(parts, &bind, &back, why, sizeof why) == 0 && back.n == 1234, "the earlier file was touched");
+        db_free(&back);
+        remove(whole);
+        remove(parts);
+        db_free(&w);
+    }
 
     db_free(&d);
     remove(path);

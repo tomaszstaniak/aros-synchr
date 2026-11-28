@@ -17,7 +17,7 @@ stpoc)
  $ST_ROOT/src/bep.c $ST_ROOT/src/lz4blk.c $ST_ROOT/src/frame.c $ST_ROOT/src/session.c
  $ST_ROOT/src/store.c $ST_ROOT/src/fetch.c $ST_ROOT/src/state.c $ST_ROOT/src/stfile.c $ST_ROOT/src/idxprog.c $ST_ROOT/src/prof.c
  $ST_ROOT/src/vv.c $ST_ROOT/src/finfo.c $ST_ROOT/src/decide.c $ST_ROOT/src/db.c $ST_ROOT/src/scan.c
- $ST_ROOT/src/tw.c $ST_ROOT/src/engine.c $ST_ROOT/src/link.c $ST_ROOT/src/conf.c $ST_ROOT/src/ctl.c $ST_ROOT/src/ctlport.c $ST_ROOT/src/disco.c $ST_ROOT/src/relay.c $ST_ROOT/src/https.c $ST_ROOT/src/reach.c
+ $ST_ROOT/src/tw.c $ST_ROOT/src/engine.c $ST_ROOT/src/link.c $ST_ROOT/src/conf.c $ST_ROOT/src/ip6.c $ST_ROOT/src/ctl.c $ST_ROOT/src/ctlport.c $ST_ROOT/src/disco.c $ST_ROOT/src/relay.c $ST_ROOT/src/https.c $ST_ROOT/src/reach.c $ST_ROOT/src/upnp.c $ST_ROOT/src/stun.c
  $ST_ROOT/src/main.c" ;;
 tlsprobe)
     # The probe counts and can fail the jitterentropy calls (tlsprobe.c).
@@ -39,7 +39,7 @@ dirbench)
 gui)
     # The Zune window (gui/stgui.c): AROS only, no OpenSSL; output stgui-app.
     WRAP=""
-    SRC="$ST_ROOT/gui/stgui.c $ST_ROOT/src/conf.c $ST_ROOT/src/devid.c" ;;
+    SRC="$ST_ROOT/gui/stgui.c $ST_ROOT/src/conf.c $ST_ROOT/src/ip6.c $ST_ROOT/src/devid.c" ;;
 stgui)
     # Zune preview (experiments/zune-preview); AROS only, no OpenSSL.
     WRAP=""

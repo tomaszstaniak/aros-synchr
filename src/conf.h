@@ -7,7 +7,12 @@
  *
  *     device office              a device and a name for it, used below
  *       id AAAAAAA-BBBBBBB-...   its Device ID
- *       address 192.168.1.10:22000    or: address dynamic
+ *       address 192.168.1.10:22000    or [2001:db8::1]:22000, quic://192.168.1.10:22000, or: dynamic
+ *
+ *       ignore-folder photos     a folder it offers that is not wanted (any number)
+ *
+ *     ignore-device BBBBBBB-...  a device that asked to connect and is not wanted
+ *                                (any number, anywhere in the file)
  *
  *     folder documents           a folder ID, the same as on the device
  *       path Work:Documents      the folder here (to the end of the line)
@@ -26,6 +31,8 @@
  *     global-discovery on        announce and look up through global discovery (on/off)
  *     relays on                  be reachable through a relay, and use relays (on/off)
  *     local-announce on          announce on the local network (on/off)
+ *     upnp on                    ask the router for a port for the listener (on/off)
+ *     quic on                    listen for QUIC on the same port (UDP) and announce it (on/off)
  *     discovery-server URL       another global discovery server (https://...)
  *     relay URL                  a relay of one's own instead of the public ones (relay://...)
  *
@@ -47,8 +54,11 @@
 typedef struct {
     char *name;
     unsigned char id[DEVID_BYTES];
-    char *ip; /* numeric IPv4; NULL (and port 0): dynamic, found by local discovery */
+    char *ip; /* numeric IPv4 or IPv6 (no brackets); NULL (and port 0): dynamic, found by discovery */
     unsigned port;
+    int quic; /* the typed address is quic://IP:PORT */
+    char **ignored_folders; /* folder IDs it offers that are not wanted */
+    size_t nignored_folders;
 } conf_device;
 
 typedef struct {
@@ -63,17 +73,19 @@ typedef struct {
 typedef struct {
     char *name; /* this device; "aros" when not given */
     unsigned listen_port; /* 0: off */
-    int global_discovery, relays, local_announce;
+    int global_discovery, relays, local_announce, upnp, quic;
     char *discovery_server; /* NULL: Syncthing's */
     char *relay;            /* NULL: the public pool */
     conf_device *devices;
     size_t ndevices;
     conf_folder *folders;
     size_t nfolders;
+    unsigned char (*ignored)[DEVID_BYTES]; /* devices that asked to connect and are not wanted */
+    size_t nignored;
 } conf;
 
-/* Non-zero: a file without any folder is accepted (a program that edits
- * the configuration sets it; the engine does not). */
+/* Kept for older callers: a file without folders or devices is always
+ * accepted now (the engine then waits for devices to ask). */
 extern int conf_allow_no_folder;
 
 /* Reads the file. 0 on success; otherwise *c is empty and why says what
@@ -88,6 +100,13 @@ int conf_parse(const char *text, conf *c, char *why, size_t why_len);
  * a name or folder ID) are refused. */
 int conf_save(const char *path, const conf *c, char *why, size_t why_len);
 void conf_free(conf *c);
+/* Devices and folders that are not wanted (the window's Ignore). The
+ * adders return 0, or -1 when out of memory; adding one twice is no
+ * change. */
+int conf_ignore_device(conf *c, const unsigned char id[DEVID_BYTES]);
+int conf_device_ignored(const conf *c, const unsigned char id[DEVID_BYTES]);
+int conf_ignore_folder(conf_device *d, const char *folder_id);
+int conf_folder_ignored(const conf_device *d, const char *folder_id);
 /* An empty configuration with the defaults (for a program that makes a
  * new one). */
 void conf_init(conf *c);

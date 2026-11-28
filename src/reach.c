@@ -1,12 +1,17 @@
 #include "reach.h"
 
+#include "bep.h"
 #include "disco.h"
+#include "frame.h"
 #include "https.h"
 #include "relay.h"
+#include "stun.h"
+#include "upnp.h"
 
 #include <openssl/rand.h>
 
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,17 +33,30 @@
 #define RACE_COUNT 8
 #define RACE_SECONDS 5
 #define RELAY_RETRY_MAX_SECONDS 300
+/* A device that is not configured and connects: its Hello is waited for
+ * this long, for the name to show; it is then remembered as asking. */
+#define ASK_SECONDS 10
+#define MAX_ASKING 4
 
 struct incoming {
     tls_conn *c;
     char from[NET_IPV4_TEXT];
     net_ms deadline;
+    const char *via; /* "incoming" (TCP) or "quic" */
 };
 
 struct invited {
     relay_dial *d;
     unsigned char peer[DEVID_BYTES];
     char from[NET_IPV4_TEXT];
+};
+
+struct asking {
+    tls_conn *c;
+    unsigned char peer[DEVID_BYTES];
+    char from[NET_IPV4_TEXT];
+    net_ms deadline;
+    frame_rx rx;
 };
 
 struct lookup {
@@ -55,7 +73,14 @@ struct reach {
     unsigned char me[DEVID_BYTES];
     tls_log_fn log;
     reach_callbacks cb;
-    int lsock;
+    int lsock, lsock6;
+    char my6[NET_ADDR_TEXT]; /* our global IPv6 address, announced with the port; "" none */
+    upnp *up;
+    net_ms up_wake;
+    tls_quic_listener *ql;
+    stun *st;
+    net_ms st_wake;
+    net_ms my6_at;
     struct incoming in[MAX_INCOMING];
     struct invited inv[MAX_INVITED];
 
@@ -78,6 +103,8 @@ struct reach {
     net_ms local_next;
     int64_t instance;
     char unknown[DEVID_TEXT_SIZE + NET_IPV4_TEXT + 2];
+    struct asking ask[MAX_ASKING];
+    reach_pending pend[REACH_MAX_PENDING];
     int again;
 };
 
@@ -108,7 +135,7 @@ reach *reach_new(const reach_options *o, const tls_identity *id, tls_log_fn log,
     tls_identity_devid(id, r->me);
     r->log = log;
     r->cb = *cb;
-    r->lsock = -1;
+    r->lsock = r->lsock6 = -1;
     r->announced = -1;
     for (int i = 0; i < RACE_COUNT; i++)
         r->race_sock[i] = -1;
@@ -123,6 +150,22 @@ reach *reach_new(const reach_options *o, const tls_identity *id, tls_log_fn log,
                 err);
             r->lsock = -1;
         }
+        if (o->quic && tls_quic_available())
+            r->ql = tls_quic_listen(id, 4, o->listen_port, log);
+        /* Our QUIC address from outside matters only to devices that look
+         * us up through global discovery. */
+        if (r->ql && o->global && !(r->st = stun_new(r->ql, NULL, log)))
+            log("stun: out of memory");
+        if (r->lsock >= 0 && o->upnp && !(r->up = upnp_new(o->listen_port, log)))
+            log("upnp: out of memory; no port on the router");
+        if (!net_has_ipv6()) {
+            log("listen: no IPv6 on this system");
+        } else if (net_tcp_listen6(o->listen_port, &r->lsock6, &err) == NET_OK) {
+            log("listen: waiting for connections on TCP %u over IPv6 too", o->listen_port);
+        } else {
+            log("listen: cannot listen on TCP %u over IPv6 (error %d)", o->listen_port, err);
+            r->lsock6 = -1;
+        }
     }
     net_ms now = net_now();
     /* A few seconds first, for the relay to be joined: one announcement
@@ -136,15 +179,21 @@ reach *reach_new(const reach_options *o, const tls_identity *id, tls_log_fn log,
 
 static void accept_some(reach *r, net_ms now)
 {
-    for (int k = 0; k < 4 && r->lsock >= 0; k++) {
+    for (int k = 0; k < 8; k++) {
+        int ls = k < 4 ? r->lsock : r->lsock6;
+        if (ls < 0)
+            continue;
         int s = -1, err = 0;
         char from[NET_IPV4_TEXT];
-        enum net_status st = net_accept(r->lsock, &s, from, &err);
-        if (st == NET_AGAIN)
-            return;
+        enum net_status st = net_accept(ls, &s, from, &err);
+        if (st == NET_AGAIN) {
+            k = k < 4 ? 3 : k; /* on to the other listener */
+            continue;
+        }
         if (st != NET_OK) {
             r->log("listen: accept failed (error %d)", err);
-            return;
+            k = k < 4 ? 3 : k;
+            continue;
         }
         int slot = -1;
         for (int i = 0; i < MAX_INCOMING && slot < 0; i++)
@@ -168,7 +217,150 @@ static void accept_some(reach *r, net_ms now)
         }
         snprintf(r->in[slot].from, sizeof r->in[slot].from, "%s", from);
         r->in[slot].deadline = now + HANDSHAKE_SECONDS * 1000;
+        r->in[slot].via = "incoming";
     }
+}
+
+static void quic_accept_some(reach *r, net_ms now)
+{
+    if (!r->ql)
+        return;
+    tls_quic_listener_step(r->ql);
+    for (int k = 0; k < 4; k++) {
+        char from[NET_ADDR_TEXT];
+        tls_conn *c = tls_quic_accept(r->ql, from);
+        if (!c)
+            return;
+        int slot = -1;
+        for (int i = 0; i < MAX_INCOMING && slot < 0; i++)
+            if (!r->in[i].c)
+                slot = i;
+        if (slot < 0) {
+            r->log("quic: a connection from %s turned away: too many handshakes at once", from);
+            tls_abort(c);
+            continue;
+        }
+        r->log("quic: connection from %s", from[0] ? from : "(unknown address)");
+        r->in[slot].c = c;
+        snprintf(r->in[slot].from, sizeof r->in[slot].from, "%s", from);
+        r->in[slot].deadline = now + HANDSHAKE_SECONDS * 1000;
+        r->in[slot].via = "quic";
+    }
+}
+
+/* ---- devices that are not configured ---- */
+
+static void note_pending(reach *r, const unsigned char peer[DEVID_BYTES], const char *name, const char *from)
+{
+    reach_pending *p = NULL, *oldest = &r->pend[0];
+    for (int i = 0; i < REACH_MAX_PENDING && !p; i++)
+        if (r->pend[i].used && memcmp(r->pend[i].id, peer, DEVID_BYTES) == 0)
+            p = &r->pend[i];
+    for (int i = 0; i < REACH_MAX_PENDING && !p; i++)
+        if (!r->pend[i].used)
+            p = &r->pend[i];
+    if (!p) {
+        for (int i = 1; i < REACH_MAX_PENDING; i++)
+            if (r->pend[i].seen < oldest->seen)
+                oldest = &r->pend[i];
+        p = oldest;
+        memset(p, 0, sizeof *p);
+    }
+    if (!p->used || memcmp(p->id, peer, DEVID_BYTES) != 0)
+        memset(p, 0, sizeof *p);
+    p->used = 1;
+    memcpy(p->id, peer, DEVID_BYTES);
+    if (name)
+        snprintf(p->name, sizeof p->name, "%s", name);
+    snprintf(p->from, sizeof p->from, "%s", from);
+    p->seen = (long long)time(NULL);
+}
+
+/* Our Hello goes out at once (the device then sends its own without
+ * waiting for anything else). */
+static int ask_begin(reach *r, struct asking *a, const unsigned char peer[DEVID_BYTES], tls_conn *c, const char *from)
+{
+    pb_writer hello, out;
+    pb_writer_init(&hello, BEP_HELLO_MAX);
+    pb_writer_init(&out, BEP_HELLO_MAX + 6);
+    bep_encode_hello(&hello, r->o.device_name ? r->o.device_name : "aros", REACH_CLIENT_NAME, REACH_CLIENT_VERSION,
+                     (int64_t)time(NULL) * 1000000000);
+    frame_put_hello(&out, &hello);
+    int ok = !hello.error && !out.error && tls_queue(c, out.data, out.len) == TLS_OK;
+    pb_writer_free(&hello);
+    pb_writer_free(&out);
+    if (!ok)
+        return -1;
+    memset(a, 0, sizeof *a);
+    a->c = c;
+    memcpy(a->peer, peer, DEVID_BYTES);
+    snprintf(a->from, sizeof a->from, "%s", from);
+    a->deadline = net_now() + ASK_SECONDS * 1000;
+    frame_rx_init(&a->rx, BEP_HELLO_MAX + 6, BEP_HELLO_MAX + 6);
+    return 0;
+}
+
+static void ask_end(reach *r, struct asking *a, const char *name)
+{
+    char text[DEVID_TEXT_SIZE];
+    devid_format(a->peer, text);
+    note_pending(r, a->peer, name, a->from);
+    r->log("listen: device %s at %s, not in the configuration, %s%s%s; noted as asking to connect", text, a->from,
+           name ? "calls itself \"" : "sent no name", name ? name : "", name ? "\"" : "");
+    tls_abort(a->c);
+    frame_rx_free(&a->rx);
+    memset(a, 0, sizeof *a);
+}
+
+static void ask_step(reach *r, net_ms now)
+{
+    for (int i = 0; i < MAX_ASKING; i++) {
+        struct asking *a = &r->ask[i];
+        if (!a->c)
+            continue;
+        if (tls_flush_some(a->c) != TLS_OK) {
+            ask_end(r, a, NULL);
+            continue;
+        }
+        unsigned char buf[2048];
+        size_t got = 0;
+        int closed = 0;
+        enum tls_result t = tls_read_some(a->c, buf, sizeof buf, &got, &closed);
+        if (t == TLS_OK && got > 0 && frame_rx_feed(&a->rx, buf, got) == 0
+            && frame_rx_next(&a->rx) == FRAME_HELLO) {
+            bep_hello h;
+            char name[REACH_NAME_MAX];
+            name[0] = 0;
+            if (bep_decode_hello(a->rx.body, a->rx.body_len, &h) == 0) {
+                size_t k = 0;
+                for (size_t j = 0; j < h.device_name.len && k + 1 < sizeof name; j++) {
+                    unsigned char ch = h.device_name.data[j];
+                    name[k++] = ch < 32 || ch == 127 ? '?' : (char)ch;
+                }
+                name[k] = 0;
+            }
+            ask_end(r, a, name[0] ? name : NULL);
+            continue;
+        }
+        if (t != TLS_OK || now >= a->deadline)
+            ask_end(r, a, NULL);
+    }
+}
+
+size_t reach_pending_count(const reach *r)
+{
+    size_t n = 0;
+    for (int i = 0; r && i < REACH_MAX_PENDING; i++)
+        n += r->pend[i].used != 0;
+    return n;
+}
+
+const reach_pending *reach_pending_get(const reach *r, size_t i)
+{
+    for (int k = 0; r && k < REACH_MAX_PENDING; k++)
+        if (r->pend[k].used && i-- == 0)
+            return &r->pend[k];
+    return NULL;
 }
 
 static void hand_over(reach *r, const unsigned char peer[DEVID_BYTES], tls_conn *c, const char *via, const char *from)
@@ -178,8 +370,19 @@ static void hand_over(reach *r, const unsigned char peer[DEVID_BYTES], tls_conn 
     if (r->cb.offer(r->cb.ctx, peer, c, via, from))
         return;
     if (!r->cb.known(r->cb.ctx, peer)) {
-        r->log("listen: device %s at %s is not in the configuration; connection closed", text, from);
+        if (strcmp(via, "relay") == 0)
+            from = "relay"; /* the relay's address says nothing about the device */
         snprintf(r->unknown, sizeof r->unknown, "%s@%s", text, from);
+        int slot = -1;
+        for (int i = 0; i < MAX_ASKING && slot < 0; i++)
+            if (!r->ask[i].c)
+                slot = i;
+        if (slot >= 0 && ask_begin(r, &r->ask[slot], peer, c, from) == 0) {
+            r->log("listen: device %s at %s is not in the configuration; waiting for its name", text, from);
+            return;
+        }
+        r->log("listen: device %s at %s is not in the configuration; connection closed", text, from);
+        note_pending(r, peer, NULL, from);
     } else {
         r->log("listen: device %s at %s already has a connection; this one closed", text, from);
     }
@@ -206,7 +409,7 @@ static void incoming_step(reach *r, net_ms now)
         tls_peer_devid(in->c, peer);
         tls_conn *c = in->c;
         in->c = NULL;
-        hand_over(r, peer, c, "incoming", in->from);
+        hand_over(r, peer, c, in->via ? in->via : "incoming", in->from);
     }
     for (int i = 0; i < MAX_INVITED; i++) {
         struct invited *v = &r->inv[i];
@@ -294,11 +497,9 @@ static void relay_step(reach *r, net_ms now)
             if (ev == RELAY_EV_INVITATION) {
                 char text[DEVID_TEXT_SIZE];
                 devid_format(inv.from, text);
-                if (!r->cb.known(r->cb.ctx, inv.from)) {
-                    r->log("relay: device %s, not in the configuration, asks for a session; not taken", text);
-                    snprintf(r->unknown, sizeof r->unknown, "%s@relay", text);
-                    continue;
-                }
+                if (!r->cb.known(r->cb.ctx, inv.from))
+                    r->log("relay: device %s, not in the configuration, asks for a session; taken to hear its name",
+                           text);
                 int slot = -1;
                 for (int i = 0; i < MAX_INVITED && slot < 0; i++)
                     if (!r->inv[i].d)
@@ -419,12 +620,56 @@ static void relay_step(reach *r, net_ms now)
 
 /* ---- announcements ---- */
 
-static int our_addresses(const reach *r, char tcp[40], const char *list[2])
+/* Our global IPv6 address, looked at again every few minutes (it
+ * changes with the network's prefix). Announced as it is: a server or
+ * device cannot fill it in from a packet that came over IPv4. */
+static void refresh_ipv6(reach *r, net_ms now)
+{
+    if (r->lsock6 < 0 || (r->my6_at && now - r->my6_at < 300 * 1000))
+        return;
+    char a[NET_ADDR_TEXT];
+    int err = 0;
+    r->my6_at = now;
+    if (net_local_ipv6(a, &err) != NET_OK)
+        a[0] = 0;
+    if (strcmp(a, r->my6) != 0) {
+        if (a[0])
+            r->log("listen: our IPv6 address is %s", a);
+        else if (r->my6[0])
+            r->log("listen: no global IPv6 address any more");
+        snprintf(r->my6, sizeof r->my6, "%s", a);
+        r->ann_next = now + ANNOUNCE_CHANGE_SECONDS * 1000;
+        r->local_next = now;
+    }
+}
+
+static int our_addresses(const reach *r, char tcp[40], char tcp6[80], char ext[80], char quic[40], char qext[80],
+                         const char *list[6])
 {
     int n = 0;
+    char sip[NET_ADDR_TEXT];
+    unsigned sport;
+    if (r->ql) {
+        snprintf(quic, 40, "quic://0.0.0.0:%u", r->o.listen_port);
+        list[n++] = quic;
+    }
+    if (r->st && stun_external(r->st, sip, &sport)) {
+        snprintf(qext, 80, "quic://%s:%u", sip, sport);
+        list[n++] = qext;
+    }
+    char eip[NET_ADDR_TEXT];
+    unsigned eport;
+    if (r->up && upnp_external(r->up, eip, &eport)) {
+        snprintf(ext, 80, "tcp://%s:%u", eip, eport);
+        list[n++] = ext;
+    }
     if (r->lsock >= 0) {
         snprintf(tcp, 40, "tcp://0.0.0.0:%u", r->o.listen_port);
         list[n++] = tcp;
+    }
+    if (r->lsock6 >= 0 && r->my6[0]) {
+        snprintf(tcp6, 80, "tcp://[%s]:%u", r->my6, r->o.listen_port);
+        list[n++] = tcp6;
     }
     if (r->joined)
         list[n++] = r->joined_url;
@@ -433,9 +678,14 @@ static int our_addresses(const reach *r, char tcp[40], const char *list[2])
 
 static void announce_step(reach *r, net_ms now)
 {
-    char tcp[40];
-    const char *list[2];
-    int n = our_addresses(r, tcp, list);
+    char tcp[40], tcp6[80], ext[80], quic[40], qext[80];
+    const char *list[6];
+    refresh_ipv6(r, now);
+    if (upnp_changed(r->up)) {
+        r->ann_next = now + ANNOUNCE_CHANGE_SECONDS * 1000;
+        r->local_next = now;
+    }
+    int n = our_addresses(r, tcp, tcp6, ext, quic, qext, list);
 
     if (r->o.local_announce && now >= r->local_next) {
         r->local_next = now + LOCAL_SECONDS * 1000;
@@ -456,8 +706,14 @@ static void announce_step(reach *r, net_ms now)
         if (status >= 200 && status < 300) {
             long again = https_header_seconds(r->ann, "Reannounce-After");
             r->ann_next = now + (again > 0 ? again : ANNOUNCE_SECONDS) * 1000L;
-            if (r->announced != 1)
-                r->log("global: announced (%s%s%s)", n ? list[0] : "", n > 1 ? ", " : "", n > 1 ? list[1] : "");
+            if (r->announced != 1) {
+                char all[600];
+                size_t o = 0;
+                all[0] = 0;
+                for (int i = 0; i < n && o < sizeof all; i++)
+                    o += (size_t)snprintf(all + o, sizeof all - o, "%s%s", i ? ", " : "", list[i]);
+                r->log("global: announced (%s)", all);
+            }
             r->announced = 1;
         } else {
             long again = s > 0 ? https_header_seconds(r->ann, "Retry-After") : -1;
@@ -472,11 +728,12 @@ static void announce_step(reach *r, net_ms now)
     }
     if (now < r->ann_next || n == 0)
         return;
-    char body[RELAY_URL_MAX + 80];
-    if (n == 2)
-        snprintf(body, sizeof body, "{\"addresses\":[\"%s\",\"%s\"]}", list[0], list[1]);
-    else
-        snprintf(body, sizeof body, "{\"addresses\":[\"%s\"]}", list[0]);
+    char body[RELAY_URL_MAX + 300];
+    size_t o = (size_t)snprintf(body, sizeof body, "{\"addresses\":[");
+    for (int i = 0; i < n && o < sizeof body; i++)
+        o += (size_t)snprintf(body + o, sizeof body - o, "%s\"%s\"", i ? "," : "", list[i]);
+    if (o < sizeof body)
+        snprintf(body + o, sizeof body - o, "]}");
     if (!(r->ann = https_start(r->id, r->announce_url, "POST", body, r->log))) {
         r->ann_next = now + ANNOUNCE_RETRY_SECONDS * 1000L;
         r->announced = 0;
@@ -572,7 +829,23 @@ void reach_step(reach *r, net_ms now, net_ms *wake)
 {
     r->again = 0;
     accept_some(r, now);
+    quic_accept_some(r, now);
+    if (r->st) {
+        net_ms sw = now + 3600 * 1000;
+        stun_step(r->st, now, &sw);
+        r->st_wake = sw;
+        if (stun_changed(r->st)) {
+            r->ann_next = now + ANNOUNCE_CHANGE_SECONDS * 1000;
+            r->local_next = now;
+        }
+    }
+    if (r->up) {
+        net_ms uw = now + 3600 * 1000;
+        upnp_step(r->up, now, &uw);
+        r->up_wake = uw;
+    }
     incoming_step(r, now);
+    ask_step(r, now);
     relay_step(r, now);
     announce_step(r, now);
     lookup_step(r, now);
@@ -585,6 +858,9 @@ void reach_step(reach *r, net_ms now, net_ms *wake)
     for (int i = 0; i < MAX_INVITED; i++)
         if (r->inv[i].d)
             EARLIER(relay_dial_deadline(r->inv[i].d));
+    for (int i = 0; i < MAX_ASKING; i++)
+        if (r->ask[i].c)
+            EARLIER(r->ask[i].deadline);
     if (r->o.relays) {
         if (r->member)
             EARLIER(relay_member_deadline(r->member));
@@ -597,6 +873,15 @@ void reach_step(reach *r, net_ms now, net_ms *wake)
     }
     if (r->o.local_announce)
         EARLIER(r->local_next);
+    if (r->up)
+        EARLIER(r->up_wake);
+    if (r->ql)
+        EARLIER(tls_quic_listener_next_event(r->ql));
+    if (r->st)
+        EARLIER(r->st_wake);
+    for (int i = 0; i < MAX_INCOMING; i++)
+        if (r->in[i].c && tls_is_quic(r->in[i].c))
+            EARLIER(tls_next_event(r->in[i].c));
     if (r->o.global)
         EARLIER(r->ann ? https_deadline(r->ann) : r->ann_next);
     for (int i = 0; i < MAX_LOOKUPS; i++)
@@ -616,9 +901,21 @@ int reach_want(const reach *r, net_wait_item *it)
         return -1;
     if (r->lsock >= 0)
         ADD(r->lsock, 1, 0);
+    if (r->lsock6 >= 0)
+        ADD(r->lsock6, 1, 0);
+    if (r->up && n < REACH_MAX_ITEMS && upnp_want(r->up, &it[n]))
+        n++;
+    if (r->ql)
+        ADD(tls_quic_listener_socket(r->ql), 1, 0);
     for (int i = 0; i < MAX_INCOMING; i++)
         if (r->in[i].c) {
             if (tls_want(r->in[i].c, 0, &sock, &rd, &wr))
+                return -1;
+            ADD(sock, rd, wr);
+        }
+    for (int i = 0; i < MAX_ASKING; i++)
+        if (r->ask[i].c) {
+            if (tls_want(r->ask[i].c, 1, &sock, &rd, &wr))
                 return -1;
             ADD(sock, rd, wr);
         }
@@ -657,8 +954,12 @@ void reach_status(const reach *r, char *out, size_t n)
     char port[12] = "-";
     if (r->lsock >= 0)
         snprintf(port, sizeof port, "%u", r->o.listen_port);
-    snprintf(out, n, "listen=%s relay=%s announced=%s unknown=%s", port, r->joined ? r->joined_url : "-",
-             r->announced < 0 ? "-" : r->announced ? "yes" : "no", r->unknown[0] ? r->unknown : "-");
+    char ub[80], sb[80];
+    snprintf(out, n, "listen=%s relay=%s announced=%s unknown=%s ipv6=%s upnp=%s quic=%s", port,
+             r->joined ? r->joined_url : "-", r->announced < 0 ? "-" : r->announced ? "yes" : "no",
+             r->unknown[0] ? r->unknown : "-", r->lsock6 < 0 ? "-" : r->my6[0] ? r->my6 : "listening",
+             r->up ? upnp_state(r->up, ub, sizeof ub) : "-",
+             !r->ql ? "-" : r->st ? stun_state(r->st, sb, sizeof sb) : "listening");
 }
 
 void reach_free(reach *r)
@@ -670,13 +971,22 @@ void reach_free(reach *r)
             tls_abort(r->in[i].c);
     for (int i = 0; i < MAX_INVITED; i++)
         relay_dial_abort(r->inv[i].d);
+    for (int i = 0; i < MAX_ASKING; i++)
+        if (r->ask[i].c) {
+            tls_abort(r->ask[i].c);
+            frame_rx_free(&r->ask[i].rx);
+        }
     relay_member_close(r->member);
     race_end(r);
     https_free(r->pool_req);
     https_free(r->ann);
     for (int i = 0; i < MAX_LOOKUPS; i++)
         https_free(r->lk[i].req);
+    upnp_free(r->up);
+    stun_free(r->st);
+    tls_quic_listener_free(r->ql); /* the socket goes with its last connection */
     net_close(r->lsock);
+    net_close(r->lsock6);
     free(r->pool);
     free(r);
 }

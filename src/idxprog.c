@@ -17,6 +17,16 @@ int idxprog_cc(idxprog *p, int64_t max_sequence, uint64_t index_id)
     return IDX_OK;
 }
 
+void idxprog_resume(idxprog *p, int64_t base)
+{
+    if (base <= 0 || p->messages > 0)
+        return;
+    p->base = base;
+    if (base > p->seen)
+        p->seen = base;
+    settle(p);
+}
+
 void idxprog_target(idxprog *p, int64_t max_sequence)
 {
     (void)idxprog_cc(p, max_sequence, 0);
@@ -27,7 +37,9 @@ int idxprog_check(const idxprog *p, int is_update, int64_t prev)
     if (!is_update) /* only the first message of the peer's index is an Index */
         return p->messages > 0 ? IDX_RESET : IDX_OK;
     /* The chain: an IndexUpdate follows on from the batch before. */
-    return p->messages == 0 || prev != p->seen ? IDX_BAD_CHAIN : IDX_OK;
+    if (p->messages == 0)
+        return p->base > 0 && prev == p->base ? IDX_OK : IDX_BAD_CHAIN;
+    return prev != p->seen ? IDX_BAD_CHAIN : IDX_OK;
 }
 
 int idxprog_message(idxprog *p, int is_update, int64_t prev, int64_t last, int64_t max_file_seq)

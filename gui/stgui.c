@@ -23,6 +23,7 @@
  * can be opened again by starting the program again. The menu item
  * "Stop synchronising and quit" ends both. */
 #include "../src/conf.h"
+#include "../src/ip6.h"
 #include "../src/ctlport.h"
 
 #include <exec/types.h>
@@ -52,8 +53,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GUI_VERSION "0.2"
-#define GUI_DATE "20.11.2026"
+#define GUI_VERSION "0.3"
+#define GUI_DATE "28.11.2026"
 #define ENGINE_NAME "SynchrEngine"
 #define START_ICON "SYS:WBStartup/Synchr"
 #define TICK_SECONDS 2
@@ -66,16 +67,39 @@ struct RxsLib *RexxSysBase;
 
 enum {
     GID_ADDDEV = 1, GID_REMDEV, GID_ADDFOL, GID_REMFOL, GID_PAUSE, GID_SCAN, GID_COPY, GID_NAME,
-    GID_DEVOK, GID_DEVCANCEL, GID_FOLOK, GID_FOLCANCEL, GID_STOPQUIT, GID_EDITDEV, GID_EDITFOL, GID_AUTOSTART, GID_PUBLIC
+    GID_DEVOK, GID_DEVCANCEL, GID_FOLOK, GID_FOLCANCEL, GID_STOPQUIT, GID_EDITDEV, GID_EDITFOL, GID_AUTOSTART, GID_PUBLIC,
+    GID_ASKADD, GID_ASKIGNORE
 };
 
 static Object *app, *win, *devlist, *follist, *status, *idtext, *namestr, *autostart, *public_servers;
 static Object *devwin, *dname, *did, *daddr, *dport;
 static Object *folwin, *fid, *fpath, *fwith;
+static Object *askgroup, *asklist;
+
+/* What waits for an answer: devices that asked to connect (the engine's
+ * "asking" lines) and folders a device shares with us (its "offered"
+ * lines), without those that are configured or ignored. */
+#define MAX_ASKING 8
+#define MAX_OFFERED 32
+static struct {
+    char id[DEVID_TEXT_SIZE + 1];
+    char name[64];
+    char from[48];
+} asking[MAX_ASKING];
+static size_t nasking;
+static struct {
+    size_t device;
+    char id[65];
+    char label[65];
+} offered[MAX_OFFERED];
+static size_t noffered;
+static char asks_shown[2048]; /* what the list shows, to change it only when that changes */
+static int dev_from_request;  /* the device window was opened for a device that asked */
+static int fol_from_request;  /* the folder window was opened for an offered folder */
 
 static conf C;
 static char dev_state[CONF_MAX_DEVICES][120];
-static char dev_found[CONF_MAX_DEVICES][40]; /* the address the engine uses, for a device found automatically */
+static char dev_found[CONF_MAX_DEVICES][64]; /* the address the engine uses, for a device found automatically */
 static char fol_state[CONF_MAX_FOLDERS][160];
 static int fol_paused[CONF_MAX_FOLDERS];
 static char progdir[600], datadir[700], confpath[800], logpath[800], idpath[800], stpoc[700];
@@ -211,7 +235,8 @@ AROS_UFH3S(IPTR, dev_display, AROS_UFHA(struct Hook *, h, A0), AROS_UFHA(char **
     } else {
         size_t i = (size_t)(IPTR)e - 1;
         if (C.devices[i].ip)
-            snprintf(addr, sizeof addr, "%s:%u", C.devices[i].ip, C.devices[i].port);
+            snprintf(addr, sizeof addr, strchr(C.devices[i].ip, ':') ? "%s[%s]:%u" : "%s%s:%u",
+                     C.devices[i].quic ? "quic://" : "", C.devices[i].ip, C.devices[i].port);
         else
             snprintf(addr, sizeof addr, "%s", dev_found[i][0] ? dev_found[i] : "automatic");
         col[0] = C.devices[i].name;
@@ -242,7 +267,58 @@ AROS_UFH3S(IPTR, fol_display, AROS_UFHA(struct Hook *, h, A0), AROS_UFHA(char **
     AROS_USERFUNC_EXIT
 }
 
-static struct Hook dev_hook, fol_hook;
+AROS_UFH3S(IPTR, ask_display, AROS_UFHA(struct Hook *, h, A0), AROS_UFHA(char **, col, A2), AROS_UFHA(APTR, e, A1))
+{
+    AROS_USERFUNC_INIT
+    static char line[300];
+    (void)h;
+    if (e) {
+        size_t i = (size_t)(IPTR)e - 1;
+        if (i < nasking)
+            snprintf(line, sizeof line, "Device \33b%s\33n (%.7s...) asks to connect %s%s",
+                     asking[i].name[0] ? asking[i].name : "without a name", asking[i].id,
+                     strcmp(asking[i].from, "relay") == 0 ? "through a relay" : "from ",
+                     strcmp(asking[i].from, "relay") == 0 ? "" : asking[i].from);
+        else if ((i -= nasking) < noffered)
+            snprintf(line, sizeof line, "%s shares folder \33b%s\33n (Folder ID %s)", C.devices[offered[i].device].name,
+                     offered[i].label[0] ? offered[i].label : offered[i].id, offered[i].id);
+        else
+            line[0] = 0;
+        col[0] = line;
+    }
+    return 0;
+    AROS_USERFUNC_EXIT
+}
+
+static struct Hook dev_hook, fol_hook, ask_hook;
+
+/* Shows what waits for an answer; the group is there only when
+ * something does. */
+static void show_asks(void)
+{
+    char sig[sizeof asks_shown];
+    size_t o = 0;
+    sig[0] = 0;
+    for (size_t i = 0; i < nasking && o < sizeof sig; i++)
+        o += (size_t)snprintf(sig + o, sizeof sig - o, "d%s %s %s\n", asking[i].id, asking[i].name, asking[i].from);
+    for (size_t i = 0; i < noffered && o < sizeof sig; i++)
+        o += (size_t)snprintf(sig + o, sizeof sig - o, "f%lu %s %s\n", (unsigned long)offered[i].device, offered[i].id,
+                              offered[i].label);
+    if (strcmp(sig, asks_shown) == 0)
+        return;
+    int had = asks_shown[0] != 0;
+    snprintf(asks_shown, sizeof asks_shown, "%s", sig);
+    set(asklist, MUIA_List_Quiet, TRUE);
+    DoMethod(asklist, MUIM_List_Clear);
+    for (size_t i = 0; i < nasking + noffered; i++)
+        DoMethod(asklist, MUIM_List_InsertSingle, (IPTR)(i + 1), MUIV_List_Insert_Bottom);
+    set(asklist, MUIA_List_Quiet, FALSE);
+    set(asklist, MUIA_List_Active, 0);
+    set(askgroup, MUIA_ShowMe, sig[0] != 0);
+    if (sig[0] && !had)
+        say(nasking ? "A device asks to connect: see Waiting for your answer"
+                    : "A device shares a folder with this one: see Waiting for your answer");
+}
 
 static void fill_lists(void)
 {
@@ -316,14 +392,55 @@ static void no_engine_states(const char *text)
     }
 }
 
+static int is_device(const unsigned char raw[DEVID_BYTES])
+{
+    for (size_t i = 0; i < C.ndevices; i++)
+        if (memcmp(C.devices[i].id, raw, DEVID_BYTES) == 0)
+            return 1;
+    return 0;
+}
+
+static int is_folder(const char *id)
+{
+    for (size_t i = 0; i < C.nfolders; i++)
+        if (strcmp(C.folders[i].id, id) == 0)
+            return 1;
+    return 0;
+}
+
 /* Takes the engine's STATUS answer into the state columns. */
 static void take_status(char *text)
 {
+    nasking = noffered = 0;
     for (char *line = text, *nl; line && *line; line = nl ? nl + 1 : NULL) {
         if ((nl = strchr(line, '\n')))
             *nl = 0;
         char name[200], state[40], a[200], b[200];
         long n1 = 0, n2 = 0, held = 0, failed = 0, conflicts = 0;
+        const char *rest;
+        if (strncmp(line, "asking ", 7) == 0 && (rest = strstr(line, " name=")) != NULL
+            && sscanf(line, "asking %199s from=%199s", name, a) == 2) {
+            unsigned char raw[DEVID_BYTES];
+            if (nasking < MAX_ASKING && devid_parse(name, raw) == 0 && !is_device(raw) && !conf_device_ignored(&C, raw)) {
+                devid_format(raw, asking[nasking].id);
+                snprintf(asking[nasking].name, sizeof asking[nasking].name, "%s", rest + 6);
+                snprintf(asking[nasking].from, sizeof asking[nasking].from, "%.47s", a);
+                nasking++;
+            }
+            continue;
+        }
+        if (strncmp(line, "offered ", 8) == 0 && (rest = strstr(line, " label=")) != NULL
+            && sscanf(line, "offered %199s device=%199s", name, a) == 2) {
+            for (size_t d = 0; d < C.ndevices; d++)
+                if (strcmp(C.devices[d].name, a) == 0 && noffered < MAX_OFFERED && strlen(name) < sizeof offered[0].id
+                    && !is_folder(name) && !conf_folder_ignored(&C.devices[d], name)) {
+                    offered[noffered].device = d;
+                    snprintf(offered[noffered].id, sizeof offered[noffered].id, "%s", name);
+                    snprintf(offered[noffered].label, sizeof offered[noffered].label, "%s", rest + 7);
+                    noffered++;
+                }
+            continue;
+        }
         if (sscanf(line, "device %199s %39s sessions=%ld retry=%ld last=%199s", name, state, &n1, &n2, a) == 5) {
             for (size_t i = 0; i < C.ndevices; i++) {
                 if (strcmp(C.devices[i].name, name) != 0)
@@ -333,7 +450,7 @@ static void take_status(char *text)
                 const char *ad = strstr(line, " address=");
                 dev_found[i][0] = 0;
                 if (ad && ad[9] != '-')
-                    sscanf(ad + 9, "%39s", dev_found[i]);
+                    sscanf(ad + 9, "%63s", dev_found[i]);
                 const char *via = strstr(line, " via=");
                 int relayed = via && strncmp(via + 5, "relay", 5) == 0;
                 if (strcmp(state, "connected") == 0)
@@ -392,15 +509,14 @@ static void take_status(char *text)
 
 static void refresh(void)
 {
-    static char answer[8192];
-    if (C.nfolders == 0) {
-        no_engine_states(C.ndevices ? "No folder yet" : "");
-    } else if (engine_running()) {
+    static char answer[16384]; /* CTL_ANSWER_MAX of src/ctl.h */
+    if (engine_running()) {
         restart_wait = 0;
         if (engine_send("STATUS", answer, sizeof answer) == 0)
             take_status(answer);
     } else {
         no_engine_states("Not running");
+        nasking = noffered = 0;
         if (restart_wait > 0) {
             restart_wait -= TICK_SECONDS;
         } else {
@@ -409,6 +525,7 @@ static void refresh(void)
                 say("The synchronisation program %s could not be started", stpoc);
         }
     }
+    show_asks();
     DoMethod(devlist, MUIM_List_Redraw, MUIV_List_Redraw_All);
     DoMethod(follist, MUIM_List_Redraw, MUIV_List_Redraw_All);
 }
@@ -422,9 +539,9 @@ static void apply(void)
         say("The settings could not be saved: %s", why);
     } else {
         engine_stop();
-        no_engine_states(C.nfolders ? "Starting..." : "No folder yet");
+        no_engine_states("Starting...");
         restart_wait = 0;
-        if (C.nfolders && !engine_start())
+        if (!engine_start())
             say("The synchronisation program %s could not be started", stpoc);
     }
     fill_lists();
@@ -488,8 +605,8 @@ static void add_device(void)
             return;
         }
     int automatic = !*addr;
-    if (!automatic && !ipv4_ok(addr)) {
-        say("The address must be numeric, like 192.168.1.10, or empty to find the device");
+    if (!automatic && !ipv4_ok(addr) && !(ip6_is_text(addr) && !strchr(addr, '%') && strcmp(addr, "::") != 0)) {
+        say("The address must be numeric, like 192.168.1.10 or 2001:db8::1, or empty to find the device");
         return;
     }
     if (!automatic && (port < 1 || port > 65535)) {
@@ -510,6 +627,8 @@ static void add_device(void)
         d->name = n;
         d->ip = ip;
         d->port = automatic ? 0 : (unsigned)port;
+        if (automatic)
+            d->quic = 0; /* a typed QUIC address (engine.conf) is kept while an address is */
         memcpy(d->id, raw, DEVID_BYTES);
         set(devwin, MUIA_Window_Open, FALSE);
         say("Device %s changed", name);
@@ -541,7 +660,11 @@ static void add_device(void)
     memcpy(nd[C.ndevices].id, raw, DEVID_BYTES);
     C.ndevices++;
     set(devwin, MUIA_Window_Open, FALSE);
-    say("Device %s added. Now add this device on %s (Device ID above).", name, name);
+    if (dev_from_request)
+        say("Device %s added; it connects in a moment", name);
+    else
+        say("Device %s added. Now add this device on %s (Device ID above).", name, name);
+    dev_from_request = 0;
     apply();
     set(devlist, MUIA_List_Active, MUIV_List_Active_Bottom);
 }
@@ -561,6 +684,9 @@ static void remove_device(void)
         }
     free(C.devices[a].name);
     free(C.devices[a].ip);
+    for (size_t k = 0; k < C.devices[a].nignored_folders; k++)
+        free(C.devices[a].ignored_folders[k]);
+    free(C.devices[a].ignored_folders);
     memmove(&C.devices[a], &C.devices[a + 1], (C.ndevices - (size_t)a - 1) * sizeof *C.devices);
     C.ndevices--;
     for (size_t i = 0; i < C.nfolders; i++)
@@ -664,7 +790,11 @@ static void add_folder(void)
     nf[C.nfolders].rescan_seconds = CONF_RESCAN_DEFAULT;
     C.nfolders++;
     set(folwin, MUIA_Window_Open, FALSE);
-    say("Folder %s added. Share it with this device on %s.", id, C.devices[a].name);
+    if (fol_from_request)
+        say("Folder %s added; it is synchronised in a moment", id);
+    else
+        say("Folder %s added. Share it with this device on %s.", id, C.devices[a].name);
+    fol_from_request = 0;
     apply();
 }
 
@@ -752,6 +882,92 @@ static long selected(Object *list, size_t n)
     LONG a = -1;
     get(list, MUIA_List_Active, &a);
     return a >= 0 && (size_t)a < n ? (long)a : -1;
+}
+
+/* A name for the configuration from the one a device calls itself: one
+ * word, not one already used. */
+static void name_from(const char *given, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const char *p = given; *p && o + 1 < cap && o < 24; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '.' && o > 0)
+            break; /* a host name: its first part */
+        out[o++] = isspace(c) || c == '"' || c == '*' || c < 32 ? '-' : (char)c;
+    }
+    out[o] = 0;
+    if (!o || out[0] == '#')
+        snprintf(out, cap, "device");
+    char base[40];
+    snprintf(base, sizeof base, "%s", out);
+    for (int n = 2; n < 100; n++) {
+        int used = 0;
+        for (size_t i = 0; i < C.ndevices; i++)
+            used |= strcmp(C.devices[i].name, out) == 0;
+        if (!used)
+            return;
+        snprintf(out, cap, "%.30s-%d", base, n);
+    }
+}
+
+static void ask_add(void)
+{
+    long i = selected(asklist, nasking + noffered);
+    if (i < 0) {
+        say("Select a line in Waiting for your answer first");
+        return;
+    }
+    if ((size_t)i < nasking) {
+        char name[40];
+        name_from(asking[i].name, name, sizeof name);
+        open_device(-1);
+        dev_from_request = 1;
+        set(dname, MUIA_String_Contents, (IPTR)name);
+        set(did, MUIA_String_Contents, (IPTR)asking[i].id);
+        return;
+    }
+    i -= (long)nasking;
+    set(devlist, MUIA_List_Active, (LONG)offered[i].device);
+    open_folder(-1);
+    fol_from_request = 1;
+    set(fid, MUIA_String_Contents, (IPTR)offered[i].id);
+    set(folwin, MUIA_Window_ActiveObject, (IPTR)fpath);
+    say("Choose the drawer on AROS for %s", offered[i].label[0] ? offered[i].label : offered[i].id);
+}
+
+/* Saves the configuration; the engine need not start again for it. */
+static int save_only(void)
+{
+    char why[300];
+    if (conf_save(confpath, &C, why, sizeof why) != 0) {
+        say("The settings could not be saved: %s", why);
+        return 0;
+    }
+    return 1;
+}
+
+static void ask_ignore(void)
+{
+    long i = selected(asklist, nasking + noffered);
+    if (i < 0) {
+        say("Select a line in Waiting for your answer first");
+        return;
+    }
+    int bad;
+    if ((size_t)i < nasking) {
+        unsigned char raw[DEVID_BYTES];
+        bad = devid_parse(asking[i].id, raw) != 0 || conf_ignore_device(&C, raw) != 0;
+        if (!bad && save_only())
+            say("Device %s will not be asked about again", asking[i].name[0] ? asking[i].name : asking[i].id);
+    } else {
+        i -= (long)nasking;
+        bad = conf_ignore_folder(&C.devices[offered[i].device], offered[i].id) != 0;
+        if (!bad && save_only())
+            say("Folder %s will not be asked about again", offered[i].id);
+    }
+    if (bad)
+        say("Out of memory");
+    refresh();
 }
 
 static void change_name(void)
@@ -996,9 +1212,8 @@ static int start_hidden(void)
         return 5;
     if (conf_load(confpath, &c, why, sizeof why) != 0)
         return 5;
-    int any = c.nfolders > 0;
     conf_free(&c);
-    if (any && !engine_running() && !engine_start())
+    if (!engine_running() && !engine_start())
         return 10;
     return 0;
 }
@@ -1037,9 +1252,10 @@ int main(int argc, char **argv)
     RexxSysBase = (struct RxsLib *)OpenLibrary((CONST_STRPTR)"rexxsyslib.library", 0);
     dev_hook.h_Entry = (HOOKFUNC)dev_display;
     fol_hook.h_Entry = (HOOKFUNC)fol_display;
+    ask_hook.h_Entry = (HOOKFUNC)ask_display;
 
     Object *badddev, *bremdev, *baddfol, *bremfol, *bpause, *bscan, *bcopy, *bdevok, *bdevcancel, *bfolok, *bfolcancel;
-    Object *beditdev, *beditfol, *devlv, *follv;
+    Object *beditdev, *beditfol, *devlv, *follv, *baskadd, *baskignore;
     Object *strip, *mstop, *mhide;
     strip = MenustripObject,
         Child, MenuObject, MUIA_Menu_Title, (IPTR)"Project",
@@ -1079,6 +1295,20 @@ int main(int argc, char **argv)
                     Child, HGroup,
                         Child, public_servers = MUI_MakeObject(MUIO_Checkmark, (IPTR)"_Use Syncthing's public servers"),
                         Child, LLabel1("_Use Syncthing's public servers (find devices anywhere, connect through a relay)"),
+                        Child, HSpace(0),
+                    End,
+                End,
+                Child, askgroup = VGroup, GroupFrameT("Waiting for your answer"), MUIA_ShowMe, FALSE,
+                    Child, ListviewObject,
+                        MUIA_Listview_List, asklist = ListObject, InputListFrame,
+                            MUIA_List_DisplayHook, (IPTR)&ask_hook,
+                        End,
+                        MUIA_FixHeightTxt, (IPTR)"\n\n",
+                        MUIA_CycleChain, 1,
+                    End,
+                    Child, HGroup,
+                        Child, baskadd = button("A_dd..."),
+                        Child, baskignore = button("_Ignore"),
                         Child, HSpace(0),
                     End,
                 End,
@@ -1129,8 +1359,8 @@ int main(int argc, char **argv)
                     Child, Label2("Device ID"),
                     Child, did = StringObject, StringFrame, MUIA_String_MaxLen, 120, MUIA_CycleChain, 1, End,
                     Child, Label2("Address"),
-                    Child, daddr = StringObject, StringFrame, MUIA_String_MaxLen, 20, MUIA_CycleChain, 1,
-                        MUIA_String_Accept, (IPTR)"0123456789.", End,
+                    Child, daddr = StringObject, StringFrame, MUIA_String_MaxLen, 46, MUIA_CycleChain, 1,
+                        MUIA_String_Accept, (IPTR)"0123456789.:abcdefABCDEF", End,
                     Child, Label2("Port"),
                     Child, dport = StringObject, StringFrame, MUIA_String_MaxLen, 12, MUIA_CycleChain, 1,
                         MUIA_String_Accept, (IPTR)"0123456789", MUIA_String_Contents, (IPTR)"22000", End,
@@ -1206,6 +1436,8 @@ int main(int argc, char **argv)
     PRESS(bdevcancel, GID_DEVCANCEL);
     PRESS(bfolok, GID_FOLOK);
     PRESS(bfolcancel, GID_FOLCANCEL);
+    PRESS(baskadd, GID_ASKADD);
+    PRESS(baskignore, GID_ASKIGNORE);
 
     set(win, MUIA_Window_Open, TRUE);
 
@@ -1232,11 +1464,13 @@ int main(int argc, char **argv)
             nnset(autostart, MUIA_Selected, autostart_on());
             nnset(public_servers, MUIA_Selected, C.global_discovery && C.relays);
             fill_lists();
-            say(C.ndevices ? "Synchronising continues when this window is closed" : "Start with Add device");
+            say(C.ndevices ? "Synchronising continues when this window is closed"
+                           : "Start with Add device, or add this device on the other computer: it then asks here");
         }
     }
     if (!usable) {
-        Object *off[] = { namestr, bcopy, badddev, beditdev, bremdev, baddfol, beditfol, bremfol, bpause, bscan, autostart, public_servers };
+        Object *off[] = { namestr, bcopy, badddev, beditdev, bremdev, baddfol, beditfol, bremfol, bpause, bscan, autostart,
+                          public_servers, baskadd, baskignore };
         for (size_t i = 0; i < sizeof off / sizeof *off; i++)
             set(off[i], MUIA_Disabled, TRUE);
     }
@@ -1266,7 +1500,7 @@ int main(int argc, char **argv)
             switch (id) {
             case GID_COPY: copy_id(); break;
             case GID_NAME: change_name(); break;
-            case GID_ADDDEV: open_device(-1); break;
+            case GID_ADDDEV: open_device(-1); dev_from_request = 0; break;
             case GID_EDITDEV:
                 if ((a = selected(devlist, C.ndevices)) < 0)
                     say("Select a device first");
@@ -1300,11 +1534,13 @@ int main(int argc, char **argv)
                 break;
             }
             case GID_DEVOK: add_device(); break;
-            case GID_DEVCANCEL: edit_dev = -1; set(devwin, MUIA_Window_Open, FALSE); break;
+            case GID_DEVCANCEL: edit_dev = -1; dev_from_request = 0; set(devwin, MUIA_Window_Open, FALSE); break;
+            case GID_ASKADD: ask_add(); break;
+            case GID_ASKIGNORE: ask_ignore(); break;
             case GID_REMDEV: remove_device(); break;
-            case GID_ADDFOL: open_folder(-1); break;
+            case GID_ADDFOL: open_folder(-1); fol_from_request = 0; break;
             case GID_FOLOK: add_folder(); break;
-            case GID_FOLCANCEL: edit_fol = -1; set(folwin, MUIA_Window_Open, FALSE); break;
+            case GID_FOLCANCEL: edit_fol = -1; fol_from_request = 0; set(folwin, MUIA_Window_Open, FALSE); break;
             case GID_REMFOL: remove_folder(); break;
             case GID_PAUSE: folder_command(1); break;
             case GID_SCAN: folder_command(0); break;

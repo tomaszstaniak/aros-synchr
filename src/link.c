@@ -1,4 +1,5 @@
 #include "link.h"
+#include "version.h"
 
 #include "bep.h"
 #include "frame.h"
@@ -16,13 +17,15 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#define CLIENT_NAME "aros-syncthing"
-#define CLIENT_VERSION "0.0.1-poc"
+#define CLIENT_NAME SYNCHR_CLIENT_NAME
+#define CLIENT_VERSION "v" SYNCHR_VERSION
 
 /* The limits and intervals of session.c, which see for the reasons. */
 #define MAX_WIRE_MESSAGE (17u << 20)
 #define MAX_DECOMPRESSED (64u << 20)
 #define HELLO_SECONDS 20
+#define LOCAL_ADDRESS_SECONDS 90
+#define GLOBAL_ADDRESS_SECONDS 3600
 #define PING_SECONDS 30
 #define SEND_SECONDS 120
 #define CONNECT_SECONDS 30
@@ -55,6 +58,8 @@ struct lfolder {
     uint32_t stop_reason;
     uint64_t self_index_id;
     int64_t self_max_seq;
+    uint64_t peer_index_id;  /* the peer's own entry in its ClusterConfig */
+    int64_t peer_max_seq;
     idxprog idx;
     int got_index, complete_told, in_sync;
     long index_files, files_reported;
@@ -68,6 +73,7 @@ struct peerlink {
     int dynamic, no_address_told;
     char known_ip[NET_IPV4_TEXT];
     unsigned known_port;
+    net_ms known_at, g_at; /* when the announced address, and the global ones, were last heard of */
     const tls_identity *id;
     unsigned char my_id[DEVID_BYTES];
     struct lfolder *f;
@@ -84,6 +90,7 @@ struct peerlink {
      * list made of the typed or announced one and these. */
     struct cand {
         int relay;
+        int quic;
         char ip[NET_IPV4_TEXT];
         unsigned port;
         relay_addr ra;
@@ -110,9 +117,20 @@ struct peerlink {
     struct lfolder *cur;       /* the folder of the index message being decoded */
     int64_t msg_max_seq;
     const char *offer_outcome;
+    /* Folders the peer shares with us that are not configured: those of
+     * its last ClusterConfig (off), and those of the one being decoded. */
+    link_offered off[LINK_MAX_OFFERED], off_new[LINK_MAX_OFFERED];
+    unsigned char off_ok[LINK_MAX_OFFERED]; /* off_new: 1 our device listed, 2 encrypted for us */
+    size_t noff, noff_new;
 };
 
 /* ---- small things ---- */
+
+/* "IP:PORT", an IPv6 address in brackets. */
+static void hostport(char *out, size_t n, const char *ip, unsigned port)
+{
+    snprintf(out, n, strchr(ip, ':') ? "[%s]:%u" : "%s:%u", ip, port);
+}
 
 long link_backoff_seconds(int failures)
 {
@@ -227,6 +245,12 @@ static void folder_drop(struct lfolder *f)
 
 /* Opens a folder up to the point where it is read. NULL, a reason to
  * leave it out (in *skip), or a fatal code. */
+static size_t link_unsent(void *ctx)
+{
+    const peerlink *l = ctx;
+    return l->conn ? tls_pending(l->conn) : 0;
+}
+
 static const char *folder_begin(peerlink *l, struct lfolder *f, size_t index, const char **skip)
 {
     char why[300];
@@ -244,7 +268,7 @@ static const char *folder_begin(peerlink *l, struct lfolder *f, size_t index, co
     l->cfg.log("sync: two-way, state file %s, folder %s", f->state_path, f->cfg->path);
     tw_config tc = { f->cfg->id, f->cfg->path, f->state_path, l->cfg.peer_id, l->my_id, f->st, l->cfg.log, l->cfg.ui,
                      send_message, l, f->cfg->rescan_seconds, TW_HASH_AUTO, SCAN_SLICE_MS, NULL,
-                     (int32_t)((index + 1) << 24) };
+                     (int32_t)((index + 1) << 24), link_unsent };
     if (!(f->tw = tw_new(&tc))) {
         folder_drop(f);
         return "OUT_OF_MEMORY";
@@ -358,6 +382,8 @@ static const char *session_begin(peerlink *l, net_ms now)
         if (f->joined)
             tw_attach(f->tw);
         f->offered = f->we_listed = f->peer_listed = f->index_reset = 0;
+        f->peer_index_id = 0;
+        f->peer_max_seq = 0;
         f->stop_reason = 0;
         memset(&f->idx, 0, sizeof f->idx);
         f->got_index = f->complete_told = 0;
@@ -503,6 +529,28 @@ static int on_file(void *ctx, const bep_file *fi)
     return 0;
 }
 
+/* A folder ID that can be configured here: one word of printable
+ * characters (conf.h), short enough to hold. */
+static int offerable_id(pb_slice id)
+{
+    if (id.len == 0 || id.len >= LINK_OFFERED_ID_MAX)
+        return 0;
+    for (size_t i = 0; i < id.len; i++)
+        if (id.data[i] <= ' ' || id.data[i] == 127 || id.data[i] == '"' || id.data[i] == '*')
+            return 0;
+    return 1;
+}
+
+static link_offered *offered_new(peerlink *l, pb_slice id, size_t *at)
+{
+    for (size_t i = 0; i < l->noff_new; i++)
+        if (strlen(l->off_new[i].id) == id.len && memcmp(l->off_new[i].id, id.data, id.len) == 0) {
+            *at = i;
+            return &l->off_new[i];
+        }
+    return NULL;
+}
+
 static int cc_folder(void *ctx, const bep_cc_folder *cf)
 {
     peerlink *l = ctx;
@@ -511,6 +559,18 @@ static int cc_folder(void *ctx, const bep_cc_folder *cf)
     quote(label, sizeof label, cf->label);
     l->cfg.log("cc: folder \"%s\" label \"%s\" type %u stop_reason %u", id, label, cf->type, cf->stop_reason);
     struct lfolder *f = find_folder(l, cf->id);
+    if (!f && offerable_id(cf->id) && cf->type != BEP_FOLDER_RECEIVE_ENCRYPTED && l->noff_new < LINK_MAX_OFFERED) {
+        link_offered *o = &l->off_new[l->noff_new];
+        memcpy(o->id, cf->id.data, cf->id.len);
+        o->id[cf->id.len] = 0;
+        size_t k = 0;
+        for (size_t i = 0; i < cf->label.len && k + 1 < sizeof o->label; i++) {
+            unsigned char c = cf->label.data[i];
+            o->label[k++] = c < 32 || c == 127 ? '?' : (char)c;
+        }
+        o->label[k] = 0;
+        l->off_ok[l->noff_new++] = 0;
+    }
     if (f) {
         f->offered = 1;
         f->stop_reason = cf->stop_reason;
@@ -529,6 +589,9 @@ static int cc_device(void *ctx, const bep_cc_folder *cf, const bep_cc_device *d)
                (unsigned long long)d->index_id, d->encryption_token_len ? " encrypted" : "",
                d->introducer ? " introducer" : "");
     struct lfolder *f = find_folder(l, cf->id);
+    size_t at = 0;
+    if (!f && d->id_valid && memcmp(d->id, l->my_id, DEVID_BYTES) == 0 && offered_new(l, cf->id, &at))
+        l->off_ok[at] = d->encryption_token_len ? 2 : 1;
     if (!f || !d->id_valid)
         return 0;
     if (memcmp(d->id, l->my_id, DEVID_BYTES) == 0) {
@@ -541,6 +604,8 @@ static int cc_device(void *ctx, const bep_cc_folder *cf, const bep_cc_device *d)
      * the peer started its index again). */
     if (memcmp(d->id, l->cfg.peer_id, DEVID_BYTES) == 0) {
         f->peer_listed = 1;
+        f->peer_index_id = d->index_id;
+        f->peer_max_seq = d->max_sequence;
         if (f->joined && idxprog_cc(&f->idx, d->max_sequence, d->index_id) == IDX_RESET)
             f->index_reset = 1;
     }
@@ -552,12 +617,24 @@ static const char *on_cluster_config(peerlink *l, const unsigned char *body, siz
     for (size_t i = 0; i < l->nf; i++) {
         struct lfolder *f = &l->f[i];
         f->offered = f->we_listed = f->peer_listed = f->index_reset = 0;
+        f->peer_index_id = 0;
+        f->peer_max_seq = 0;
         f->stop_reason = 0;
     }
+    l->noff_new = 0;
     if (bep_decode_cluster_config(body, len, l, cc_folder, cc_device) != 0) {
         l->cfg.log("bep: malformed ClusterConfig");
         return "PROTOCOL_ERROR";
     }
+    /* Offered: shared with us (our device listed), not encrypted for us
+     * (an untrusted device keeps only encrypted data; not supported). */
+    l->noff = 0;
+    for (size_t i = 0; i < l->noff_new; i++)
+        if (l->off_ok[i] == 1) {
+            l->off[l->noff++] = l->off_new[i];
+            l->cfg.log("cc: the peer shares folder \"%s\" (\"%s\") with us; it is not configured here",
+                       l->off_new[i].id, l->off_new[i].label);
+        }
     l->got_cc = 1;
     l->cc_count++;
     const char *none = "FOLDER_NOT_SHARED";
@@ -603,6 +680,13 @@ static const char *on_cluster_config(peerlink *l, const unsigned char *body, siz
                        "cannot be established");
         if (f->idx.complete)
             UI(l, "Index received: the folder is empty on the peer");
+        if (l->cc_count == 1) {
+            /* Delta index: does the peer go on from what we stored of its index? */
+            const char *ro = tw_peer_own(f->tw, f->peer_listed, f->peer_index_id, f->peer_max_seq);
+            if (ro)
+                return ro;
+            idxprog_resume(&f->idx, tw_peer_resume_point(f->tw));
+        }
         const char *r = tw_peer_cc(f->tw, f->we_listed, f->self_index_id, f->self_max_seq);
         if (r)
             return r;
@@ -610,7 +694,14 @@ static const char *on_cluster_config(peerlink *l, const unsigned char *body, siz
         any = 1;
     }
     scope(l, NULL);
-    return any ? NULL : none;
+    if (!any) {
+        /* Nothing to synchronise now; the connection stays (as Syncthing
+         * keeps it), so the device shows as connected, what it offers is
+         * known, and a folder it shares later comes with its next
+         * ClusterConfig (CLUSTER_CONFIG_CHANGED above). */
+        l->cfg.log("cc: no folder in common now (%s); the connection stays", none);
+    }
+    return NULL;
 }
 
 static const char *on_index(peerlink *l, uint32_t type, const unsigned char *body, size_t len)
@@ -775,7 +866,10 @@ static const char *on_hello(peerlink *l)
         char id[DEVID_TEXT_SIZE];
         devid_format(l->cfg.peer_id, id);
         UI(l, "Connected to Syncthing %s at %s:%u over TLS 1.3%s", l->peer_version, l->addr_ip, l->addr_port,
-           strcmp(l->via, "relay") == 0 ? ", through a relay" : strcmp(l->via, "incoming") == 0 ? " (it connected to us)" : "");
+           strcmp(l->via, "relay") == 0      ? ", through a relay"
+           : strcmp(l->via, "incoming") == 0 ? " (it connected to us)"
+           : strcmp(l->via, "quic") == 0     ? " over QUIC"
+                                             : "");
         UI(l, "Peer identity verified (device %.7s-...)", id);
     }
 
@@ -790,11 +884,12 @@ static const char *on_hello(peerlink *l)
         struct lfolder *f = &l->f[i];
         if (!f->joined)
             continue;
-        uint64_t my_index_id = 0;
-        int64_t my_max = 0;
+        uint64_t my_index_id = 0, peer_index_id = 0;
+        int64_t my_max = 0, peer_max = 0;
         tw_cc_self(f->tw, &my_index_id, &my_max);
+        tw_cc_peer(f->tw, &peer_index_id, &peer_max);
         bep_cc_device_out devs[2] = {
-            { peer, "", 0, 0 },
+            { peer, "", peer_max, peer_index_id },
             { l->my_id, l->cfg.device_name, my_max, my_index_id },
         };
         bep_encode_cluster_config(&body, f->cfg->id, "", BEP_FOLDER_SEND_RECEIVE, devs, 2);
@@ -969,7 +1064,7 @@ static const char *up_step(peerlink *l, net_ms now, net_ms *wake)
 
 peerlink *link_new(const link_config *cfg, const tls_identity *id)
 {
-    if (cfg->nfolders < 1 || cfg->nfolders > LINK_MAX_FOLDERS)
+    if (cfg->nfolders > LINK_MAX_FOLDERS)
         return NULL;
     peerlink *l = calloc(1, sizeof *l);
     if (!l)
@@ -983,7 +1078,7 @@ peerlink *link_new(const link_config *cfg, const tls_identity *id)
     l->id = id;
     tls_identity_devid(id, l->my_id);
     l->nf = cfg->nfolders;
-    if (!(l->f = calloc(l->nf, sizeof *l->f))) {
+    if (!(l->f = calloc(l->nf ? l->nf : 1, sizeof *l->f))) {
         free(l);
         return NULL;
     }
@@ -1041,9 +1136,11 @@ static const char *attempt_begin(peerlink *l, net_ms now)
     if (l->round_end)
         l->cand_next = 0;
     l->via = "direct";
+    int quic = 0;
     if (k < primary) {
         snprintf(l->addr_ip, sizeof l->addr_ip, "%s", l->dynamic ? l->known_ip : l->typed_ip);
         l->addr_port = l->dynamic ? l->known_port : l->cfg.port;
+        quic = !l->dynamic && l->cfg.quic && tls_quic_available();
     } else {
         const struct cand *c = &l->g[k - primary];
         snprintf(l->addr_ip, sizeof l->addr_ip, "%s", c->relay ? c->ra.ip : c->ip);
@@ -1054,8 +1151,19 @@ static const char *attempt_begin(peerlink *l, net_ms now)
                 return "RELAY_UNREACHABLE";
             return NULL;
         }
+        quic = c->quic;
     }
-    enum tls_result tr = tls_start(l->id, l->addr_ip, l->addr_port, l->cfg.peer_id, l->cfg.log, &l->conn);
+    tls_opts o;
+    memset(&o, 0, sizeof o);
+    o.ip = l->addr_ip;
+    o.port = l->addr_port;
+    o.sock = -1;
+    o.check = TLS_CHECK_PIN;
+    o.expected = l->cfg.peer_id;
+    o.quic = quic;
+    if (quic)
+        l->via = "quic";
+    enum tls_result tr = tls_start_opts(l->id, &o, l->cfg.log, &l->conn);
     if (tr != TLS_OK) {
         l->conn = NULL;
         return tls_result_name(tr);
@@ -1065,13 +1173,60 @@ static const char *attempt_begin(peerlink *l, net_ms now)
 
 static const char *conn_step(peerlink *l, net_ms now, net_ms *wake);
 
+/* Addresses heard of long ago are forgotten, as Syncthing does: an
+ * announcement on the local network after three missed ones (90 s), the
+ * answer of global discovery after an hour without a new one (lookups
+ * repeat every five minutes while the device is away). Not while a
+ * connection is up: it says where the device is. */
+static long address_seconds(const char *env, long dflt)
+{
+#ifdef NET_TEST_HOOKS
+    const char *v = getenv(env); /* host tests: shorter lifetimes */
+    if (v && atol(v) > 0)
+        return atol(v);
+#else
+    (void)env;
+#endif
+    return dflt;
+}
+
+static void expire_addresses(peerlink *l, net_ms now)
+{
+    if (!l->dynamic || l->state == L_UP || l->state == L_CONNECT)
+        return;
+    long local_s = address_seconds("STPOC_LOCAL_ADDRESS_SECONDS", LOCAL_ADDRESS_SECONDS);
+    long global_s = address_seconds("STPOC_GLOBAL_ADDRESS_SECONDS", GLOBAL_ADDRESS_SECONDS);
+    if (l->known_ip[0] && now - l->known_at > (net_ms)local_s * 1000) {
+        scope(l, NULL);
+        l->cfg.log("discovery: %s:%u was last announced %lld s ago; forgotten", l->known_ip, l->known_port,
+                   (long long)((now - l->known_at) / 1000));
+        unscope(l);
+        l->known_ip[0] = 0;
+        l->known_port = 0;
+        l->cand_next = 0;
+    }
+    if (l->ng > 0 && now - l->g_at > (net_ms)global_s * 1000) {
+        scope(l, NULL);
+        l->cfg.log("discovery: the %d address(es) from global discovery are an hour old; forgotten", l->ng);
+        unscope(l);
+        l->ng = 0;
+        l->cand_next = 0;
+    }
+}
+
 const char *link_step(peerlink *l, net_ms now, net_ms *wake)
 {
+    expire_addresses(l, now);
     net_ms ow = now + 3600 * 1000;
     offline_step(l, now, &ow);
     const char *r = conn_step(l, now, wake);
     if (ow < *wake)
         *wake = ow;
+    if (l->conn && tls_is_quic(l->conn)) {
+        net_ms qe = tls_next_event(l->conn); /* QUIC's own timers */
+        if (qe < *wake)
+            *wake = qe;
+    }
     return r;
 }
 
@@ -1126,8 +1281,10 @@ static const char *conn_step(peerlink *l, net_ms now, net_ms *wake)
             else if (l->f[i].skip)
                 why = l->f[i].skip;
         }
-        if (paused == (int)l->nf)
+        if (paused == (int)l->nf && l->nf)
             why = "ALL_FOLDERS_PAUSED";
+        if (l->nf == 0)
+            usable = 1; /* connected all the same: it may offer folders */
         if (!usable) {
             if (l->offered) {
                 tls_abort(l->offered);
@@ -1297,16 +1454,16 @@ void link_get_status(const peerlink *l, net_ms now, link_status *out)
     if (l->state == L_CONNECT || l->state == L_UP) {
         out->via = l->via;
         if (l->addr_port)
-            snprintf(out->address, sizeof out->address, "%s:%u", l->addr_ip, l->addr_port);
+            hostport(out->address, sizeof out->address, l->addr_ip, l->addr_port);
         else
             snprintf(out->address, sizeof out->address, "%s", l->addr_ip);
     } else if (!l->dynamic) {
-        snprintf(out->address, sizeof out->address, "%.15s:%u", l->typed_ip, l->cfg.port);
+        hostport(out->address, sizeof out->address, l->typed_ip, l->cfg.port);
     } else if (l->known_ip[0]) {
-        snprintf(out->address, sizeof out->address, "%s:%u", l->known_ip, l->known_port);
+        hostport(out->address, sizeof out->address, l->known_ip, l->known_port);
     } else if (l->ng) {
         const struct cand *c = &l->g[0];
-        snprintf(out->address, sizeof out->address, "%s:%u", c->relay ? c->ra.ip : c->ip, c->relay ? c->ra.port : c->port);
+        hostport(out->address, sizeof out->address, c->relay ? c->ra.ip : c->ip, c->relay ? c->ra.port : c->port);
     }
     out->addresses = candidates(l);
 }
@@ -1322,7 +1479,7 @@ int link_offer(peerlink *l, tls_conn *c, const char *via, const char *from)
         l->end_request = "REPLACED_BY_DIRECT";
     }
     l->offered = c;
-    l->offered_via = strcmp(via, "relay") == 0 ? "relay" : "incoming";
+    l->offered_via = strcmp(via, "relay") == 0 ? "relay" : strcmp(via, "quic") == 0 ? "quic" : "incoming";
     snprintf(l->offered_from, sizeof l->offered_from, "%s", from ? from : "");
     if (l->last_end && strcmp(l->last_end, "NO_ADDRESS") == 0)
         l->last_end = NULL;
@@ -1333,8 +1490,9 @@ int link_offer(peerlink *l, tls_conn *c, const char *via, const char *from)
     return 1;
 }
 
-/* tcp://IP:PORT (tcp4 too) or relay://...; host names, IPv6 and other
- * schemes are passed over. */
+/* tcp://IP:PORT (tcp4 too), tcp://[IPv6]:PORT (tcp6 too) or relay://...;
+ * host names, unspecified addresses and other schemes are passed over,
+ * and IPv6 where the system has none (the attempt would only fail). */
 static int parse_candidate(const char *url, struct cand *c)
 {
     memset(c, 0, sizeof *c);
@@ -1342,17 +1500,41 @@ static int parse_candidate(const char *url, struct cand *c)
         c->relay = 1;
         return relay_parse_url(url, &c->ra);
     }
-    const char *h = strncmp(url, "tcp://", 6) == 0 ? url + 6 : strncmp(url, "tcp4://", 7) == 0 ? url + 7 : NULL;
+    const char *h = strncmp(url, "tcp://", 6) == 0    ? url + 6
+                    : strncmp(url, "tcp4://", 7) == 0 ? url + 7
+                    : strncmp(url, "tcp6://", 7) == 0 ? url + 7
+                                                      : NULL;
+    if (!h && tls_quic_available()) {
+        h = strncmp(url, "quic://", 7) == 0    ? url + 7
+            : strncmp(url, "quic4://", 8) == 0 ? url + 8
+            : strncmp(url, "quic6://", 8) == 0 ? url + 8
+                                               : NULL;
+        c->quic = h != NULL;
+    }
     if (!h)
         return -1;
-    const char *colon = strchr(h, ':');
-    if (!colon || (size_t)(colon - h) >= sizeof c->ip)
-        return -1;
-    memcpy(c->ip, h, (size_t)(colon - h));
-    c->ip[colon - h] = 0;
+    const char *colon;
+    if (*h == '[') {
+        const char *close = strchr(h, ']');
+        if (!close || close[1] != ':' || (size_t)(close - h - 1) >= sizeof c->ip || !net_has_ipv6())
+            return -1;
+        memcpy(c->ip, h + 1, (size_t)(close - h - 1));
+        c->ip[close - h - 1] = 0;
+        colon = close + 1;
+        if (!net_is_ipv6(c->ip) || strcmp(c->ip, "::") == 0 || strchr(c->ip, '%'))
+            return -1; /* a link-local zone from elsewhere means nothing here */
+    } else {
+        colon = strchr(h, ':');
+        if (!colon || (size_t)(colon - h) >= sizeof c->ip)
+            return -1;
+        memcpy(c->ip, h, (size_t)(colon - h));
+        c->ip[colon - h] = 0;
+        if (!net_is_ipv4(c->ip) || strcmp(c->ip, "0.0.0.0") == 0)
+            return -1;
+    }
     char *e;
     long port = strtol(colon + 1, &e, 10);
-    if (!net_is_ipv4(c->ip) || strcmp(c->ip, "0.0.0.0") == 0 || port < 1 || port > 65535 || (*e && *e != '/'))
+    if (port < 1 || port > 65535 || (*e && *e != '/'))
         return -1;
     c->port = (unsigned)port;
     return 0;
@@ -1364,28 +1546,31 @@ int link_set_global(peerlink *l, const char *const *urls, int n)
         return 0;
     struct cand list[LINK_MAX_GLOBAL];
     int k = 0;
-    for (int pass = 0; pass < 2; pass++)
+    /* TCP first, then QUIC, then relays (Syncthing's priorities). */
+    for (int pass = 0; pass < 3; pass++)
         for (int i = 0; i < n && k < LINK_MAX_GLOBAL; i++) {
             struct cand c;
-            if (parse_candidate(urls[i], &c) != 0 || c.relay != pass)
+            if (parse_candidate(urls[i], &c) != 0 || (c.relay ? 2 : c.quic ? 1 : 0) != pass)
                 continue;
             int dup = 0;
             for (int j = 0; j < k; j++)
                 dup |= strcmp(list[j].relay ? list[j].ra.url : list[j].ip, c.relay ? c.ra.url : c.ip) == 0
-                       && list[j].port == c.port;
+                       && list[j].port == c.port && list[j].quic == c.quic;
             if (!dup)
                 list[k++] = c;
         }
+    l->g_at = net_now();
     int same = k == l->ng;
     for (int i = 0; same && i < k; i++)
-        same = list[i].relay == l->g[i].relay && list[i].port == l->g[i].port
+        same = list[i].relay == l->g[i].relay && list[i].quic == l->g[i].quic && list[i].port == l->g[i].port
                && strcmp(list[i].relay ? list[i].ra.url : list[i].ip, l->g[i].relay ? l->g[i].ra.url : l->g[i].ip) == 0;
     if (same)
         return 0;
     scope(l, NULL);
     l->cfg.log("discovery: global discovery gives %d usable address(es) of %d", k, n);
     for (int i = 0; i < k; i++)
-        l->cfg.log("discovery:   %s%s:%u", list[i].relay ? "relay " : "", list[i].relay ? list[i].ra.ip : list[i].ip,
+        l->cfg.log("discovery:   %s%s:%u", list[i].relay ? "relay " : list[i].quic ? "quic " : "",
+                   list[i].relay ? list[i].ra.ip : list[i].ip,
                    list[i].relay ? list[i].ra.port : list[i].port);
     unscope(l);
     int had = candidates(l);
@@ -1416,6 +1601,7 @@ int link_set_address(peerlink *l, const char *ip, unsigned port)
 {
     if (!l->dynamic || !ip || !*ip || strlen(ip) >= sizeof l->known_ip || port < 1 || port > 65535)
         return 0;
+    l->known_at = net_now();
     if (strcmp(l->known_ip, ip) == 0 && l->known_port == port)
         return 0;
     scope(l, NULL);
@@ -1522,4 +1708,14 @@ int link_pause(peerlink *l, const char *folder_id, int paused)
 long link_sessions(const peerlink *l)
 {
     return l->sessions;
+}
+
+size_t link_offered_count(const peerlink *l)
+{
+    return l->noff;
+}
+
+const link_offered *link_offered_get(const peerlink *l, size_t i)
+{
+    return i < l->noff ? &l->off[i] : NULL;
 }

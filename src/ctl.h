@@ -7,10 +7,20 @@
  *   STATUS           one line for this device's reachability (reach.h),
  *                    then one per device and per folder:
  *                      network listen=PORT relay=URL announced=yes|no unknown=ID@IP
+ *                             ipv6=ADDRESS|listening|- upnp=IP:PORT|searching|none|unusable|-
+ *                             quic=listening|-
  *                      device NAME STATE sessions=N retry=SECONDS last=REASON address=IP:PORT
- *                             via=direct|incoming|relay addresses=N
+ *                             via=direct|incoming|relay|quic addresses=N
  *                      folder ID STATE device=NAME why=REASON received=N
  *                             deleted=N conflicts=N held=N failed=N in=BYTES out=BYTES
+ *                      asking ID from=ADDRESS ago=SECONDS name=NAME
+ *                             a device that is not configured connected
+ *                             (reach.h); NAME, from its Hello, runs to the
+ *                             end of the line and may be empty or hold spaces
+ *                      offered ID device=NAME label=LABEL
+ *                             a configured device shares folder ID with us
+ *                             and it is not configured here (link.h);
+ *                             LABEL runs to the end of the line
  *                    (the words of link.h; "-" for an empty value, such
  *                    as the address of a device not found yet, whose
  *                    last is NO_ADDRESS; new

@@ -95,6 +95,25 @@ int main(void)
     CHECK(idxprog_message(&p, 0, 0, 17, 17) == IDX_OK, "batch 1");
     CHECK(idxprog_message(&p, 1, 17, 50, 50) == IDX_OK && p.complete, "batch 2 with sparse sequences");
 
+    /* Resumed from a stored sequence (delta index): nothing new means
+     * complete at once; otherwise the first message is an IndexUpdate
+     * that follows on from the stored sequence. */
+    memset(&p, 0, sizeof p);
+    idxprog_cc(&p, 40, 0x1111);
+    idxprog_resume(&p, 40);
+    CHECK(p.complete && p.seen == 40, "resumed at the peer's own sequence: not complete");
+    memset(&p, 0, sizeof p);
+    idxprog_cc(&p, 45, 0x1111);
+    idxprog_resume(&p, 40);
+    CHECK(!p.complete, "resumed behind the peer: complete too early");
+    CHECK(idxprog_message(&p, 1, 39, 45, 45) == IDX_BAD_CHAIN, "a first update not following the stored sequence accepted");
+    CHECK(idxprog_message(&p, 1, 40, 45, 45) == IDX_OK && p.complete, "the first update after the stored sequence");
+    CHECK(idxprog_message(&p, 1, 45, 47, 47) == IDX_UPDATE, "a later change");
+    memset(&p, 0, sizeof p);
+    idxprog_cc(&p, 45, 0x1111);
+    idxprog_resume(&p, 40);
+    CHECK(idxprog_message(&p, 0, 0, 45, 45) == IDX_OK && p.complete, "a whole Index instead of the delta refused");
+
     printf("%s: test_idxprog\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

@@ -110,8 +110,8 @@ int engine_run(const engine_config *cfg, const tls_identity *id, const char **re
     /* One item per link, and one more for the discovery socket. */
     net_wait_item *items = calloc(n + 1 + REACH_MAX_ITEMS, sizeof *items);
     const char *fatal = NULL;
-    if (!links || !items || n == 0)
-        fatal = n == 0 ? "BAD_ARGUMENT" : "OUT_OF_MEMORY";
+    if (!links || !items)
+        fatal = "OUT_OF_MEMORY";
     for (size_t i = 0; !fatal && i < n; i++)
         if (!(links[i] = link_new(&cfg->devices[i], id)))
             fatal = "OUT_OF_MEMORY";

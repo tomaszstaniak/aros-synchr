@@ -244,8 +244,8 @@ static int run_engine(int argc, char **argv, const char *dir)
         }
         plog("engine: configuration %s: %lu device(s), %lu folder(s), this device is \"%s\"", argv[4],
              (unsigned long)c.ndevices, (unsigned long)c.nfolders, c.name);
-        devs = calloc(c.ndevices, sizeof *devs);
-        folders = calloc(c.nfolders, sizeof *folders);
+        devs = calloc(c.ndevices ? c.ndevices : 1, sizeof *devs);
+        folders = calloc(c.nfolders ? c.nfolders : 1, sizeof *folders);
         if (!devs || !folders) {
             free(devs);
             free(folders);
@@ -265,10 +265,9 @@ static int run_engine(int argc, char **argv, const char *dir)
                          c.folders[i].path, c.devices[d].name, c.folders[i].rescan_seconds);
                     at++;
                 }
-            if (at == first) {
-                plog("engine: device \"%s\" has no folder and is not contacted", c.devices[d].name);
-                continue;
-            }
+            if (at == first)
+                plog("engine: device \"%s\" has no folder yet; it is connected to see what it offers",
+                     c.devices[d].name);
             if (at - first > LINK_MAX_FOLDERS) {
                 plog("engine: device \"%s\" has more than %d folders", c.devices[d].name, LINK_MAX_FOLDERS);
                 free(devs);
@@ -280,6 +279,7 @@ static int run_engine(int argc, char **argv, const char *dir)
             l->name = c.devices[d].name;
             l->ip = c.devices[d].ip;
             l->port = c.devices[d].port;
+            l->quic = c.devices[d].quic;
             memcpy(l->peer_id, c.devices[d].id, DEVID_BYTES);
             l->device_name = c.name;
             l->identity_dir = dir;
@@ -334,6 +334,9 @@ static int run_engine(int argc, char **argv, const char *dir)
         ro.local_announce = c.local_announce;
         ro.lookup_url = ro.announce_url = c.discovery_server;
         ro.fixed_relay = c.relay;
+        ro.device_name = c.name;
+        ro.upnp = c.upnp;
+        ro.quic = c.quic;
 #ifndef __AROS__
         /* Host tests: a relay pool of their own. */
         ro.pool_url = getenv("STPOC_RELAY_POOL");

@@ -183,35 +183,12 @@ int stfile_read(const char *path, char **out, size_t *out_len, char *why, size_t
     return 0;
 }
 
-int stfile_write(const char *path, const pb_writer *m, char *why, size_t why_len)
+/* <path>.tmp is complete: it takes the place of <path> as described in
+ * stfile.h. */
+static int commit(const char *path, const char *tmp, char *why, size_t why_len)
 {
-    char tmp[1100], old[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    char old[1100];
     snprintf(old, sizeof old, "%s.old", path);
-    unsigned char sum[32];
-    if (m->error || sha256(m->data, m->len, sum) != 0) {
-        why_set(why, why_len, "state too large or out of memory");
-        return -1;
-    }
-    char sumline[4 + 64 + 2];
-    memcpy(sumline, "end ", 4);
-    for (int i = 0; i < 32; i++)
-        snprintf(sumline + 4 + 2 * i, 3, "%02x", sum[i]);
-    sumline[68] = '\n';
-
-    FILE *f = fopen(tmp, "wb");
-    int bad = !f;
-    if (f) {
-        bad |= fwrite(m->data, 1, m->len, f) != m->len;
-        bad |= fwrite(sumline, 1, 69, f) != 69;
-        bad |= fflush(f) != 0 || ferror(f);
-        bad |= fclose(f) != 0;
-    }
-    if (bad) {
-        why_set(why, why_len, "writing %s failed (errno %d)", tmp, errno);
-        remove(tmp);
-        return -1;
-    }
     struct stat st;
     int had = stat(path, &st) == 0;
     remove(old);
@@ -237,4 +214,119 @@ int stfile_write(const char *path, const pb_writer *m, char *why, size_t why_len
     }
     remove(old);
     return 0;
+}
+
+static void sum_line(const unsigned char sum[32], char line[69])
+{
+    memcpy(line, "end ", 4);
+    for (int i = 0; i < 32; i++)
+        snprintf(line + 4 + 2 * i, 3, "%02x", sum[i]);
+    line[68] = '\n';
+}
+
+int stfile_write(const char *path, const pb_writer *m, char *why, size_t why_len)
+{
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    unsigned char sum[32];
+    if (m->error || sha256(m->data, m->len, sum) != 0) {
+        why_set(why, why_len, "state too large or out of memory");
+        return -1;
+    }
+    char sumline[69];
+    sum_line(sum, sumline);
+    FILE *f = fopen(tmp, "wb");
+    int bad = !f;
+    if (f) {
+        bad |= fwrite(m->data, 1, m->len, f) != m->len;
+        bad |= fwrite(sumline, 1, 69, f) != 69;
+        bad |= fflush(f) != 0 || ferror(f);
+        bad |= fclose(f) != 0;
+    }
+    if (bad) {
+        why_set(why, why_len, "writing %s failed (errno %d)", tmp, errno);
+        remove(tmp);
+        return -1;
+    }
+    return commit(path, tmp, why, why_len);
+}
+
+struct stfile_out {
+    FILE *f;
+    EVP_MD_CTX *md;
+    size_t len;
+    int bad;
+    char path[1100], tmp[1100];
+};
+
+stfile_out *stfile_out_open(const char *path, char *why, size_t why_len)
+{
+    stfile_out *o = calloc(1, sizeof *o);
+    if (!o) {
+        why_set(why, why_len, "out of memory");
+        return NULL;
+    }
+    snprintf(o->path, sizeof o->path, "%s", path);
+    snprintf(o->tmp, sizeof o->tmp, "%s.tmp", path);
+    if (!(o->md = EVP_MD_CTX_new()) || !EVP_DigestInit_ex(o->md, EVP_sha256(), NULL)) {
+        EVP_MD_CTX_free(o->md);
+        free(o);
+        why_set(why, why_len, "out of memory");
+        return NULL;
+    }
+    if (!(o->f = fopen(o->tmp, "wb"))) {
+        why_set(why, why_len, "cannot write %s (errno %d)", o->tmp, errno);
+        EVP_MD_CTX_free(o->md);
+        free(o);
+        return NULL;
+    }
+    return o;
+}
+
+int stfile_out_put(stfile_out *o, const void *data, size_t len)
+{
+    if (o->bad || o->len + len > STFILE_MAX)
+        return o->bad = -1;
+    if (len && (fwrite(data, 1, len, o->f) != len || !EVP_DigestUpdate(o->md, data, len)))
+        return o->bad = -1;
+    o->len += len;
+    return 0;
+}
+
+int stfile_out_finish(stfile_out *o, char *why, size_t why_len)
+{
+    unsigned char sum[32];
+    unsigned int n = 0;
+    char line[69];
+    int bad = o->bad || !EVP_DigestFinal_ex(o->md, sum, &n) || n != 32;
+    if (!bad) {
+        sum_line(sum, line);
+        bad |= fwrite(line, 1, 69, o->f) != 69;
+    }
+    bad |= fflush(o->f) != 0 || ferror(o->f);
+    bad |= fclose(o->f) != 0;
+    o->f = NULL;
+    int rc;
+    if (bad) {
+        why_set(why, why_len, o->len > STFILE_MAX ? "state too large" : "writing %s failed (errno %d)", o->tmp, errno);
+        remove(o->tmp);
+        rc = -1;
+    } else {
+        rc = commit(o->path, o->tmp, why, why_len);
+    }
+    EVP_MD_CTX_free(o->md);
+    free(o);
+    return rc;
+}
+
+void stfile_out_abort(stfile_out *o)
+{
+    if (!o)
+        return;
+    if (o->f) {
+        fclose(o->f);
+        remove(o->tmp);
+    }
+    EVP_MD_CTX_free(o->md);
+    free(o);
 }

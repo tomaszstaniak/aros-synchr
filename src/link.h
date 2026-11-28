@@ -31,7 +31,9 @@
  *
  * A folder that cannot be used (its directory or marker is missing) or
  * that the peer does not share or has paused stays out of the session
- * and the other folders go on; a session with no usable folder ends. */
+ * and the other folders go on. A session with no usable folder, and a
+ * device with no folder configured at all, stays connected: it shows as
+ * connected and the folders it offers are known (link_offered_get). */
 #ifndef ST_LINK_H
 #define ST_LINK_H
 
@@ -51,6 +53,7 @@ typedef struct {
     const char *name;         /* the device's name in the configuration, for log lines; NULL: none */
     const char *ip;           /* numeric IPv4; NULL: none yet, given later with link_set_address */
     unsigned port;
+    int quic;                 /* the typed address is reached over QUIC */
     unsigned char peer_id[DEVID_BYTES];
     const char *device_name;  /* ours, sent in the Hello */
     const char *identity_dir; /* the state files are kept here */
@@ -65,6 +68,18 @@ typedef struct {
 } link_config;
 
 typedef struct peerlink peerlink;
+
+/* A folder the device shares with us and that is not configured here,
+ * from its last ClusterConfig (a device whose folders are all configured
+ * offers none). Only IDs that the configuration can hold. */
+#define LINK_MAX_OFFERED 16
+#define LINK_OFFERED_ID_MAX 65
+typedef struct {
+    char id[LINK_OFFERED_ID_MAX];
+    char label[LINK_OFFERED_ID_MAX];
+} link_offered;
+size_t link_offered_count(const peerlink *l);
+const link_offered *link_offered_get(const peerlink *l, size_t i);
 
 /* The configuration and everything it points to must outlive the link. */
 peerlink *link_new(const link_config *cfg, const tls_identity *id);
@@ -91,7 +106,7 @@ typedef struct {
     const char *name;     /* "" when the device has no name */
     const char *state;    /* waiting, reading, connecting, connected */
     const char *last_end; /* why the last attempt ended, or ""; NO_ADDRESS: none was made, no address is known */
-    char address[32];     /* "IP:PORT": of the connection (a relay's, through one; only IP for one that came
+    char address[64];     /* "IP:PORT" ("[IPv6]:PORT"): of the connection (a relay's, through one; only IP for one that came
                            * in), otherwise the first to try; "" when not known */
     const char *via;      /* connecting, connected: direct, incoming (it connected to us) or relay; otherwise "" */
     int addresses;        /* how many addresses are known to try */

@@ -108,6 +108,8 @@ host)
 # aros-reach.sh, $tag: this machine's relay and discovery server
 name aros-$tag
 listen 22000
+upnp off
+quic off
 discovery-server https://10.0.2.2:22174/
 relay $RELAY
 
@@ -212,7 +214,7 @@ verify)
     [ -f "$got/9-done.txt" ] || bad "the guest script did not reach its end"
     has 1-status.txt "^network listen=22000 relay=relay://$H:22173/?id=$RID announced=yes "
     has 1-status.txt "^device beta connected .* via=relay "
-    has 2-status.txt "unknown=$LOOP@127.0.0.1\$"
+    has 2-status.txt "unknown=$LOOP@127.0.0.1 "
     has 3-status.txt "^device gamma connected .* via=relay "
     has 4-status.txt "^folder rb-$tag in-sync "
     has 4-status.txt "^folder rc-$tag in-sync "

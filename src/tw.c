@@ -20,6 +20,14 @@
 #define REQUEST_SECONDS 60
 /* Body size at which an index is split into another message. */
 #define INDEX_BATCH (1u << 20)
+/* Our file about to be replaced is hashed in steps from this size on,
+ * this many blocks per step. */
+#define PREHASH_MIN_BYTES (1 << 20)
+#define PREHASH_BLOCKS_PER_STEP 8
+/* State entries written per step of a write in pieces. */
+#define SAVE_STEP_ENTRIES 500
+/* Index messages wait while more than this is still unsent. */
+#define OUT_SEND_HOLD ((size_t)1 << 20)
 /* State writes: at most this often while changes arrive; after a failure
  * the next attempt waits this long, doubled up to the maximum. */
 #define SAVE_MS 5000
@@ -76,7 +84,14 @@ struct tw {
     struct rescan rs;
 
     db d;     /* our records */
-    db peer;  /* the peer's latest entry per name (its sequence) */
+    /* The peer's latest entry per name, kept between connections and in
+     * the file state_path.peer (index = the peer's index ID, sequence =
+     * the highest of its sequences taken), so that the next connection
+     * asks only for what follows (delta index). */
+    db peer;
+    char *peer_path;
+    int peer_dirty;   /* peer differs from its file */
+    int peer_resumed; /* this connection goes on from the stored entries */
     char **present; /* on disk at the last scan, not recorded (unsupported, not accepted) */
     size_t npresent;
 
@@ -102,9 +117,28 @@ struct tw {
     net_ms deadline;
 
     int attached;     /* between tw_attach and tw_detach */
+    size_t (*pending)(void *ctx);
+    db_saver *sv, *psv;   /* state and peer's entries being written (save_steps) */
+    finfo_hasher *ph;     /* our file about to be replaced, hashed in steps (prehash_step) */
+    char *ph_name;
+    int ph_state;         /* 0 not done, 1 matched, 2 not matched or not known */
+    int64_t ph_size, ph_mtime;
+    net_ms sv_started;
+    int64_t sv_seq;
+    int sv_restarts;
+    struct {          /* our index going out (send_records) */
+        int active, full;
+        int64_t from, prev, upto;
+        char **names;
+        size_t n, i;
+    } ox;
     tw_stats stats;
     tw_stats base;    /* stats at the last tw_detach */
 };
+
+static void out_free(tw *t);
+static void steps_abort(tw *t);
+static void prehash_drop(tw *t);
 
 #define UI(t, ...) do { if ((t)->ui) (t)->ui(__VA_ARGS__); } while (0)
 
@@ -121,7 +155,10 @@ tw *tw_new(const tw_config *c)
     t->folder = strdup(c->folder_id);
     t->root = strdup(c->root);
     t->state_path = strdup(c->state_path);
-    if (!t->folder || !t->root || !t->state_path) {
+    size_t pl = strlen(c->state_path) + 6;
+    if ((t->peer_path = malloc(pl)) != NULL)
+        snprintf(t->peer_path, pl, "%s.peer", c->state_path);
+    if (!t->folder || !t->root || !t->state_path || !t->peer_path) {
         tw_free(t);
         return NULL;
     }
@@ -138,6 +175,7 @@ tw *tw_new(const tw_config *c)
     t->slice_ms = c->slice_ms;
     t->stop = c->stop;
     t->next_id = c->id_base + 1;
+    t->pending = c->pending;
     return t;
 }
 
@@ -167,6 +205,9 @@ void tw_free(tw *t)
 {
     if (!t)
         return;
+    out_free(t);
+    steps_abort(t);
+    prehash_drop(t);
     store_abort(t->file);
     rescan_drop(t);
     for (size_t i = 0; i < t->n; i++)
@@ -180,6 +221,7 @@ void tw_free(tw *t)
     free(t->present);
     db_free(&t->d);
     db_free(&t->peer);
+    free(t->peer_path);
     free(t->folder);
     free(t->root);
     free(t->state_path);
@@ -222,8 +264,12 @@ void tw_detach(tw *t)
     for (size_t i = 0; i < t->ndel; i++)
         free_dl(&t->del[i]);
     t->ndel = 0;
-    db_free(&t->peer);
-    t->rs.deferred = 0; /* they were entries of that index */
+    out_free(t);
+    prehash_drop(t);
+    /* The peer's entries stay (and their file): the next connection goes
+     * on from them. Those deferred for a scan are decided again then. */
+    t->rs.deferred = 0;
+    t->peer_resumed = 0;
     t->peer_complete = t->have_peer_cc = t->index_started = 0;
     t->start_seq = t->announced_seq = 0;
     t->base = t->stats;
@@ -266,42 +312,75 @@ static void note_in(char ***list, size_t *n, const char *name)
 
 static db_binding binding(const tw *t)
 {
-    db_binding b = { t->folder, t->root, t->peer_id, t->my_id };
+    db_binding b = { t->folder, t->root, t->peer_id, t->my_id, 0 };
     return b;
 }
 
 static void announce_new(tw *t);
 
+/* The peer's entries, after our state: a failure costs only a longer
+ * index next time (the file left holds less, or is removed when it
+ * cannot be trusted any more). */
+static void save_peer(tw *t)
+{
+    if (!t->peer_dirty || t->rebuild) /* during a rebuild the whole index is wanted next time too */
+        return;
+    char why[1200];
+    db_binding b = { t->folder, t->root, t->peer_id, t->my_id, 1 };
+    if (t->peer.index_id == 0 || t->peer.sequence < 1) {
+        remove(t->peer_path);
+        t->peer_dirty = 0;
+        return;
+    }
+    if (db_save(t->peer_path, &b, &t->peer, why, sizeof why) == 0) {
+        t->peer_dirty = 0;
+        return;
+    }
+    remove(t->peer_path);
+    t->log("state: the peer's entries could not be written (%s); the next connection takes its whole index", why);
+}
+
+static void load_peer(tw *t)
+{
+    char why[1200];
+    db_binding b = { t->folder, t->root, t->peer_id, t->my_id, 1 };
+    memset(&t->peer, 0, sizeof t->peer);
+    if (t->rebuild) {
+        remove(t->peer_path); /* versions are settled against the whole index */
+        return;
+    }
+    int rc = db_load(t->peer_path, &b, &t->peer, why, sizeof why);
+    if (rc == 0) {
+        t->log("state: the peer's entries: %lu, its index %016llx up to sequence %lld", (unsigned long)t->peer.n,
+               (unsigned long long)t->peer.index_id, (long long)t->peer.sequence);
+        return;
+    }
+    memset(&t->peer, 0, sizeof t->peer);
+    if (rc != 1) {
+        t->log("state: the peer's entries not used (%s); its whole index is taken", why);
+        remove(t->peer_path);
+    }
+}
+
 #ifdef TW_TEST_HOOKS
 int tw_test_fail_saves; /* the next N state writes fail */
 #endif
 
-static int save(tw *t)
+/* After a state write: on success the records up to seq are announced
+ * and the peer's entries follow; on failure the next attempt waits. */
+static int save_done(tw *t, int rc, const char *why, net_ms started, int64_t seq)
 {
-    char why[1200];
-    db_binding b = binding(t);
-    t->stats.state_saves++;
-    net_ms started = net_now();
-    int rc;
-#ifdef TW_TEST_HOOKS
-    if (tw_test_fail_saves > 0) {
-        tw_test_fail_saves--;
-        snprintf(why, sizeof why, "test hook: state write made to fail");
-        rc = -1;
-    } else
-#endif
-        rc = db_save(t->state_path, &b, &t->d, why, sizeof why);
     t->saved_at = net_now();
     if (rc == 0) {
-        t->dirty = 0;
         t->fail_run = 0;
-        t->saved_seq = t->d.sequence;
+        t->saved_seq = seq;
         t->gap = (t->saved_at - started) * 4;
         if (t->gap < SAVE_MS)
             t->gap = SAVE_MS;
         announce_new(t);
         return 0;
     }
+    t->dirty = 1;
     t->stats.state_failures++;
     t->fail_run++;
     t->gap = RETRY_MS;
@@ -315,9 +394,133 @@ static int save(tw *t)
     return -1;
 }
 
+static void steps_abort(tw *t)
+{
+    db_save_abort(t->sv);
+    db_save_abort(t->psv);
+    t->sv = t->psv = NULL;
+}
+
+static int save(tw *t)
+{
+    char why[1200];
+    db_binding b = binding(t);
+    steps_abort(t);
+    t->stats.state_saves++;
+    net_ms started = net_now();
+    int rc;
+#ifdef TW_TEST_HOOKS
+    if (tw_test_fail_saves > 0) {
+        tw_test_fail_saves--;
+        snprintf(why, sizeof why, "test hook: state write made to fail");
+        rc = -1;
+    } else
+#endif
+        rc = db_save(t->state_path, &b, &t->d, why, sizeof why);
+    if (rc == 0)
+        t->dirty = 0;
+    rc = save_done(t, rc, why, started, t->d.sequence);
+    if (rc == 0)
+        save_peer(t);
+    return rc;
+}
+
+/* The state and the peer's entries written a piece at a time from
+ * tw_step (a large folder's state takes long to write on slow disks): a
+ * write that the records change under starts again; after three such
+ * restarts, or for a small folder, it is done at once. */
+static void save_steps(tw *t, net_ms now, net_ms *wake)
+{
+    char why[1200];
+    if (t->sv) {
+        if (t->dirty) {
+            db_save_abort(t->sv);
+            t->sv = NULL;
+            t->sv_restarts++;
+            return; /* begun again below, next time */
+        }
+        int r = db_save_step(t->sv, &t->d, SAVE_STEP_ENTRIES, why, sizeof why);
+        if (r == 0) {
+            *wake = now;
+            return;
+        }
+        t->sv = NULL;
+        if (r == -2) {
+            t->dirty = 1;
+            t->sv_restarts++;
+            return;
+        }
+        if (r == 1)
+            t->sv_restarts = 0;
+        save_done(t, r == 1 ? 0 : -1, why, t->sv_started, t->sv_seq);
+        return;
+    }
+    if (t->psv) {
+        int r = db_save_step(t->psv, &t->peer, SAVE_STEP_ENTRIES, why, sizeof why);
+        if (r == 0) {
+            *wake = now;
+            return;
+        }
+        t->psv = NULL;
+        if (r == -2)
+            t->peer_dirty = 1;
+        else if (r == -1) {
+            remove(t->peer_path);
+            t->log("state: the peer's entries could not be written (%s); the next connection takes its whole index",
+                   why);
+        }
+        return;
+    }
+    if (t->dirty && now - t->saved_at >= t->gap) {
+        db_binding b = binding(t);
+        int fail_hook = 0;
+#ifdef TW_TEST_HOOKS
+        fail_hook = tw_test_fail_saves > 0;
+#endif
+        if (fail_hook || t->sv_restarts >= 3 || t->d.n < SAVE_STEP_ENTRIES) {
+            save(t);
+            t->sv_restarts = 0;
+            return;
+        }
+        t->stats.state_saves++;
+        t->sv_started = net_now();
+        t->sv_seq = t->d.sequence;
+        if (!(t->sv = db_save_begin(t->state_path, &b, &t->d, why, sizeof why))) {
+            save_done(t, -1, why, t->sv_started, t->sv_seq);
+            return;
+        }
+        t->dirty = 0;
+        *wake = now;
+        return;
+    }
+    if (!t->dirty && t->peer_dirty && !t->rebuild && now - t->saved_at >= t->gap) {
+        if (t->peer.n < SAVE_STEP_ENTRIES || t->peer.index_id == 0 || t->peer.sequence < 1) {
+            save_peer(t);
+            t->saved_at = now;
+            return;
+        }
+        db_binding b = { t->folder, t->root, t->peer_id, t->my_id, 1 };
+        if ((t->psv = db_save_begin(t->peer_path, &b, &t->peer, why, sizeof why)) != NULL) {
+            t->peer_dirty = 0;
+            *wake = now;
+        } else {
+            save_peer(t);
+        }
+        t->saved_at = now;
+    }
+}
+
 int tw_flush(tw *t)
 {
-    return t->dirty ? save(t) : 0;
+    if (t->sv)
+        t->dirty = 1; /* the write in pieces is replaced by one at once */
+    if (t->psv)
+        t->peer_dirty = 1;
+    steps_abort(t);
+    int rc = t->dirty ? save(t) : 0;
+    if (rc == 0)
+        save_peer(t);
+    return rc;
 }
 
 /* A new or replaced record: takes the next sequence. */
@@ -344,9 +547,25 @@ static int cmp_entry_seq(const void *a, const void *b)
 
 /* Sends our records with from < sequence <= saved_seq, in sequence
  * order: as an Index when full (from 0, the first message), otherwise as
- * IndexUpdates following on from `from`. */
+ * IndexUpdates following on from `from`. Only the names are listed at
+ * once; the messages are made a batch at a time while the connection
+ * takes them (send_some, also from tw_step), so a large index is never
+ * all in memory at once. Records that change meanwhile are announced
+ * afterwards under their new sequence. */
+static const char *send_some(tw *t);
+
+static void out_free(tw *t)
+{
+    for (size_t i = 0; i < t->ox.n; i++)
+        free(t->ox.names[i]);
+    free(t->ox.names);
+    memset(&t->ox, 0, sizeof t->ox);
+}
+
 static const char *send_records(tw *t, int64_t from, int full)
 {
+    if (t->ox.active)
+        return NULL; /* announce_new follows when this one is done */
     db_entry **list = malloc((t->d.n ? t->d.n : 1) * sizeof *list);
     if (!list)
         return "OUT_OF_MEMORY";
@@ -357,57 +576,87 @@ static const char *send_records(tw *t, int64_t from, int full)
             list[k++] = e;
     }
     qsort(list, k, sizeof *list, cmp_entry_seq);
-    size_t i = 0;
-    int64_t prev = from;
-    do {
+    char **names = calloc(k ? k : 1, sizeof *names);
+    for (size_t i = 0; names && i < k; i++)
+        if (!(names[i] = strdup(list[i]->f.name))) {
+            for (size_t j = 0; j < i; j++)
+                free(names[j]);
+            free(names);
+            names = NULL;
+        }
+    free(list);
+    if (!names)
+        return "OUT_OF_MEMORY";
+    t->ox.active = 1;
+    t->ox.full = full;
+    t->ox.from = t->ox.prev = from;
+    t->ox.upto = t->saved_seq;
+    t->ox.names = names;
+    t->ox.n = k;
+    t->ox.i = 0;
+    return send_some(t);
+}
+
+static const char *send_some(tw *t)
+{
+    while (t->ox.active) {
+        if (t->pending && t->pending(t->ctx) > OUT_SEND_HOLD)
+            return NULL; /* the rest when the connection has taken this */
         pb_writer files, w;
         pb_writer_init(&files, (size_t)64 << 20);
         pb_writer_init(&w, (size_t)64 << 20);
-        int64_t last = prev;
+        int64_t last = t->ox.prev;
         size_t count = 0;
-        for (; i < k && files.len < INDEX_BATCH; i++) {
+        for (; t->ox.i < t->ox.n && files.len < INDEX_BATCH; t->ox.i++) {
+            db_entry *e = db_find(&t->d, t->ox.names[t->ox.i]);
+            if (!e || e->f.sequence <= t->ox.from || e->f.sequence > t->ox.upto || e->status == TS_PROVISIONAL)
+                continue; /* changed meanwhile: announced under its new sequence */
             pb_writer fi;
             pb_writer_init(&fi, (size_t)32 << 20);
-            if (finfo_encode(&fi, &list[i]->f) != 0) {
+            if (finfo_encode(&fi, &e->f) != 0) {
                 pb_writer_free(&fi);
                 continue;
             }
             pb_put_message_field(&files, 2, &fi);
             pb_writer_free(&fi);
-            last = list[i]->f.sequence;
+            if (e->f.sequence > last)
+                last = e->f.sequence;
             count++;
         }
-        if (full) {
-            pb_put_string_field(&w, 1, t->folder);
-            pb_put_varint_field(&w, 3, (uint64_t)last);
-        } else {
-            if (count == 0) {
+        int done = t->ox.i >= t->ox.n;
+        if (count > 0 || t->ox.full) {
+            if (t->ox.full) {
+                pb_put_string_field(&w, 1, t->folder);
+                pb_put_varint_field(&w, 3, (uint64_t)last);
+            } else {
+                bep_encode_index_update_start(&w, t->folder, last, t->ox.prev);
+            }
+            pb_put_raw(&w, files.data, files.len);
+            enum tls_result r = t->send(t->ctx, t->ox.full ? BEP_INDEX : BEP_INDEX_UPDATE, &w);
+            if (r != TLS_OK) {
                 pb_writer_free(&files);
                 pb_writer_free(&w);
-                break;
+                out_free(t);
+                return tls_result_name(r);
             }
-            bep_encode_index_update_start(&w, t->folder, last, prev);
+            t->stats.announced += (long)count;
+            t->log("tw: sent %s with %lu entr%s (sequence %lld..%lld)", t->ox.full ? "Index" : "IndexUpdate",
+                   (unsigned long)count, count == 1 ? "y" : "ies", (long long)(count ? t->ox.prev + 1 : t->ox.prev),
+                   (long long)last);
+            if (last > t->announced_seq)
+                t->announced_seq = last;
+            t->ox.prev = last;
+            t->ox.full = 0;
         }
-        pb_put_raw(&w, files.data, files.len);
         pb_writer_free(&files);
-        enum tls_result r = t->send(t->ctx, full ? BEP_INDEX : BEP_INDEX_UPDATE, &w);
         pb_writer_free(&w);
-        if (r != TLS_OK) {
-            free(list);
-            return tls_result_name(r);
+        if (done) {
+            if (t->announced_seq < t->ox.upto)
+                t->announced_seq = t->ox.upto; /* provisional records are announced after their resolution */
+            out_free(t);
+            announce_new(t); /* what was recorded while this went out */
         }
-        t->stats.announced += (long)count;
-        t->log("tw: sent %s with %lu entr%s (sequence %lld..%lld)", full ? "Index" : "IndexUpdate",
-               (unsigned long)count, count == 1 ? "y" : "ies", (long long)(count ? prev + 1 : prev),
-               (long long)last);
-        if (last > t->announced_seq)
-            t->announced_seq = last;
-        prev = last;
-        full = 0;
-    } while (i < k);
-    if (t->announced_seq < t->saved_seq)
-        t->announced_seq = t->saved_seq; /* provisional records are announced after their resolution */
-    free(list);
+    }
     return NULL;
 }
 
@@ -993,6 +1242,7 @@ const char *tw_prepare_begin(tw *t)
             t->rebuild = 1;
         }
     }
+    load_peer(t);
     if (first && ensure_marker(t) != 0) {
         t->log("tw: cannot create %s in %s", SCAN_MARKER, t->root);
         return "FOLDER_UNAVAILABLE";
@@ -1267,6 +1517,66 @@ static const char *evaluate(tw *t, db_entry *p)
     return NULL;
 }
 
+static const char *decide_entry(tw *t, db_entry *p)
+{
+    if (t->rebuild && !t->peer_complete)
+        return NULL; /* decided when the peer's index is complete */
+    if (t->rs.phase != RS_IDLE) {
+        /* Decided against the folder as the scan leaves it. */
+        p->status = PS_DEFERRED;
+        t->rs.deferred++;
+        return NULL;
+    }
+    return evaluate(t, p);
+}
+
+void tw_cc_peer(const tw *t, uint64_t *index_id, int64_t *max_sequence)
+{
+    *index_id = t->peer.index_id;
+    *max_sequence = t->peer.index_id ? t->peer.sequence : 0;
+}
+
+int64_t tw_peer_resume_point(const tw *t)
+{
+    return t->peer_resumed ? t->peer.sequence : 0;
+}
+
+const char *tw_peer_own(tw *t, int listed, uint64_t index_id, int64_t max_sequence)
+{
+    t->peer_resumed = 0;
+    if (!listed || index_id == 0 || index_id != t->peer.index_id || max_sequence < t->peer.sequence) {
+        if (t->peer.n || t->peer.index_id)
+            t->log("tw: the peer's index is %s; its stored entries are dropped and the whole index is taken",
+                   !listed || !index_id ? "not named" : index_id != t->peer.index_id ? "another one now"
+                                                                                       : "behind what is stored");
+        db_free(&t->peer);
+        memset(&t->peer, 0, sizeof t->peer);
+        t->peer.index_id = listed ? index_id : 0;
+        t->peer_dirty = 1;
+        return NULL;
+    }
+    t->peer_resumed = 1;
+    t->log("tw: going on from the peer's index up to sequence %lld (%lu entries stored); only what follows is sent",
+           (long long)t->peer.sequence, (unsigned long)t->peer.n);
+    /* What the stored entries asked for is decided again, as the whole
+     * index would have been: a download that did not finish last time is
+     * queued again. */
+    for (size_t i = 0; i < t->peer.n; i++) {
+        db_entry *p = &t->peer.e[i];
+        char w[300];
+        p->status = PS_OPEN;
+        if ((p->f.type == BEP_FILE || p->f.type == BEP_DIRECTORY) && !p->f.invalid
+            && store_accept(t->st, p->f.name, p->f.type == BEP_DIRECTORY, w, sizeof w) != 0) {
+            block(t, p, "not taken", w);
+            continue;
+        }
+        const char *r = decide_entry(t, p);
+        if (r)
+            return r;
+    }
+    return NULL;
+}
+
 const char *tw_offer(tw *t, const bep_file *fi)
 {
     finfo r;
@@ -1284,6 +1594,9 @@ const char *tw_offer(tw *t, const bep_file *fi)
         finfo_free(&r);
         return "OUT_OF_MEMORY";
     }
+    t->peer_dirty = 1;
+    if (r.sequence > t->peer.sequence)
+        t->peer.sequence = r.sequence;
     char w[300];
     if ((r.type == BEP_FILE || r.type == BEP_DIRECTORY) && !r.invalid
         && store_accept(t->st, r.name, r.type == BEP_DIRECTORY, w, sizeof w) != 0) {
@@ -1294,15 +1607,7 @@ const char *tw_offer(tw *t, const bep_file *fi)
         return NULL;
     }
     finfo_free(&r);
-    if (t->rebuild && !t->peer_complete)
-        return NULL; /* decided when the peer's index is complete */
-    if (t->rs.phase != RS_IDLE) {
-        /* Decided against the folder as the scan leaves it. */
-        p->status = PS_DEFERRED;
-        t->rs.deferred++;
-        return NULL;
-    }
-    return evaluate(t, p);
+    return decide_entry(t, p);
 }
 
 /* ---- serving the peer's requests ---- */
@@ -1455,13 +1760,83 @@ const char *tw_response(tw *t, int32_t id, pb_slice data, uint32_t code)
 
 struct expect {
     const finfo *f;
+    int quick;           /* the file was hashed in steps beforehand and matched ... */
+    int64_t size, mtime; /* ... with this size and date */
 };
 
-/* store_commit check: the file under the final name is still our record. */
+/* store_commit check: the file under the final name is still our record.
+ * After a hash in steps (prehash_step) the same size and date are enough;
+ * anything else is hashed again here. */
 static int still_ours(void *ctx, const char *path)
 {
     const struct expect *x = ctx;
+    struct stat st;
+    if (x->quick && stat(path, &st) == 0 && (int64_t)st.st_size == x->size && (int64_t)st.st_mtime == x->mtime)
+        return 0;
     return finfo_path_matches(path, x->f) ? 0 : -1;
+}
+
+static void prehash_drop(tw *t)
+{
+    finfo_hash_abort(t->ph);
+    t->ph = NULL;
+    free(t->ph_name);
+    t->ph_name = NULL;
+    t->ph_state = 0;
+}
+
+/* Before a large file of ours is replaced, it is hashed a few blocks per
+ * step, so the check at the replacement does not read it all at once.
+ * Only where dates can be trusted, and for a file not written in the
+ * last moments before the hash began (a later write changes its date).
+ * Returns 1 while hashing goes on; 0 when done (t->ph_state 1 matched,
+ * 2 did not or could not tell). */
+static int prehash_step(tw *t, const char *name, const finfo *ours)
+{
+    if (t->ph_name && strcmp(t->ph_name, name) != 0)
+        prehash_drop(t);
+    if (t->ph_state)
+        return 0;
+    if (!t->ph) {
+        char *path = store_full_path(t->st, name);
+        struct stat st;
+        free(t->ph_name);
+        t->ph_name = strdup(name);
+        if (!path || !t->ph_name || stat(path, &st) != 0 || !S_ISREG(st.st_mode) || (int64_t)st.st_size != ours->size
+            || now_unix() - (int64_t)st.st_mtime <= DATE_WINDOW_S + 1
+            || !(t->ph = finfo_hash_begin(path, ours->size))) {
+            free(path);
+            t->ph_state = 2; /* the check at the replacement hashes it */
+            return 0;
+        }
+        free(path);
+        t->ph_size = (int64_t)st.st_size;
+        t->ph_mtime = (int64_t)st.st_mtime;
+    }
+    for (int k = 0; k < PREHASH_BLOCKS_PER_STEP; k++) {
+        int rc = finfo_hash_step(t->ph);
+        if (rc == 2)
+            continue;
+        if (rc == 0) {
+            finfo g;
+            memset(&g, 0, sizeof g);
+            finfo_hash_finish(t->ph, &g);
+            t->ph = NULL;
+            char *path = store_full_path(t->st, name);
+            struct stat st;
+            int same = finfo_same_blocks(&g, ours) && path && stat(path, &st) == 0
+                       && (int64_t)st.st_size == t->ph_size && (int64_t)st.st_mtime == t->ph_mtime;
+            free(path);
+            free(g.blocks);
+            t->ph_state = same ? 1 : 2;
+        } else {
+            finfo_hash_abort(t->ph);
+            t->ph = NULL;
+            t->ph_state = 2;
+        }
+        return 0;
+    }
+    return 1;
 }
 
 /* Records the peer's entry as ours after it was installed. */
@@ -1620,7 +1995,12 @@ static void apply_deletion(tw *t, struct dl *x)
     } else if (x->conflict) {
         rc = store_remove_file(t->st, x->name, accept_any, NULL, why, sizeof why);
     } else {
-        struct expect ex = { &L->f };
+        struct expect ex = { &L->f, 0, 0, 0 };
+        if (t->ph_state == 1 && t->ph_name && strcmp(t->ph_name, x->name) == 0) {
+            ex.quick = 1;
+            ex.size = t->ph_size;
+            ex.mtime = t->ph_mtime;
+        }
         rc = store_remove_file(t->st, x->name, still_ours, &ex, why, sizeof why);
     }
     if (rc == 0) {
@@ -1664,6 +2044,13 @@ const char *tw_step(tw *t, net_ms now, net_ms *wake)
 {
     char why[1024];
     *wake = now + 3600 * 1000;
+    if (t->ox.active && t->attached) {
+        const char *r = send_some(t);
+        if (r)
+            return r;
+        if (t->ox.active)
+            *wake = now + 200; /* also woken when the socket takes more */
+    }
     if (t->waiting) {
         if (now < t->deadline) {
             *wake = t->deadline;
@@ -1715,7 +2102,18 @@ const char *tw_step(tw *t, net_ms now, net_ms *wake)
         /* What was here when the download was decided must still be
          * here: our recorded version, or nothing. */
         db_entry *L = db_find(&t->d, x->name);
-        struct expect ex = { L && !L->f.deleted ? &L->f : NULL };
+        struct expect ex = { L && !L->f.deleted ? &L->f : NULL, 0, 0, 0 };
+        if (ex.f && !x->conflict && ex.f->type == BEP_FILE && ex.f->size >= PREHASH_MIN_BYTES && t->trust_dates
+            && prehash_step(t, x->name, ex.f)) {
+            *wake = now; /* more of it next time */
+            return NULL;
+        }
+        if (t->ph_state == 1 && t->ph_name && strcmp(t->ph_name, x->name) == 0) {
+            ex.quick = 1;
+            ex.size = t->ph_size;
+            ex.mtime = t->ph_mtime;
+        }
+        prehash_drop(t);
         int replaced = 0, cr;
         char cname[1100] = "";
         store_file *done = t->file;
@@ -1778,10 +2176,17 @@ const char *tw_step(tw *t, net_ms now, net_ms *wake)
     }
     while (t->rs.phase == RS_IDLE && t->n == 0 && !t->file && t->ndel > 0) {
         size_t i = next_deletion(t);
+        db_entry *L = db_find(&t->d, t->del[i].name);
+        if (L && !L->f.deleted && L->f.type == BEP_FILE && !t->del[i].conflict && L->f.size >= PREHASH_MIN_BYTES
+            && t->trust_dates && prehash_step(t, t->del[i].name, &L->f)) {
+            *wake = now; /* more of it next time */
+            break;
+        }
         struct dl x = t->del[i];
         memmove(t->del + i, t->del + i + 1, (t->ndel - i - 1) * sizeof *t->del);
         t->ndel--;
         apply_deletion(t, &x);
+        prehash_drop(t);
         free_dl(&x);
     }
     if (t->rs.phase != RS_IDLE
@@ -1796,9 +2201,8 @@ const char *tw_step(tw *t, net_ms now, net_ms *wake)
         if (t->rs.phase == RS_IDLE)
             t->next_rescan = net_now() + t->rescan_seconds * 1000;
     }
-    if (t->dirty && net_now() - t->saved_at >= t->gap)
-        save(t);
-    if (t->dirty) {
+    save_steps(t, net_now(), wake);
+    if ((t->dirty || t->peer_dirty) && !t->sv && !t->psv) {
         net_ms at = t->saved_at + t->gap;
         if (at < *wake)
             *wake = at;
@@ -1822,7 +2226,7 @@ int tw_scanning(const tw *t)
 
 int tw_idle(const tw *t)
 {
-    return t->n == 0 && t->ndel == 0 && !t->waiting && !t->dirty;
+    return t->n == 0 && t->ndel == 0 && !t->waiting && !t->dirty && !t->sv;
 }
 
 int tw_settled(const tw *t)
@@ -1856,7 +2260,7 @@ int tw_settled(const tw *t)
 
 int tw_state_saved(const tw *t)
 {
-    return !t->dirty && !t->state_lost;
+    return !t->dirty && !t->sv && !t->state_lost;
 }
 
 const char *tw_result(const tw *t)
@@ -1865,7 +2269,7 @@ const char *tw_result(const tw *t)
     tw_get_session_stats(t, &ss);
     if (ss.failed > 0)
         return "FILES_FAILED";
-    if (t->dirty || t->state_lost)
+    if (t->dirty || t->sv || t->state_lost)
         return "STATE_NOT_SAVED";
     if (t->stats.unchecked > 0)
         return "UNCHECKED";
