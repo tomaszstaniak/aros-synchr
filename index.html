@@ -17,7 +17,7 @@
 <div class="wrap hero-copy">
 <h1>Your AROS files,<br>on all your computers</h1>
 <p class="intro">Synchr keeps drawers on your AROS computer the same as folders on your PC, Mac, Linux machine or phone. Save a file on AROS and it is on your laptop a moment later. Change it there and the change comes back.</p>
-<p class="fine">For ABIv11 distributions, mainline AROS on PC and the Raspberry Pi. Version 0.3, open source (MIT).</p>
+<p class="fine">For ABIv11 distributions, mainline AROS on PC and the Raspberry Pi. Version 0.4, open source (MIT).</p>
 </div>
 <div class="wrap demo">
 <figure class="stage"><img src="assets/window.png" width="808" height="660" alt="The Synchr window: this computer's name and Device ID, one device called laptop that is connected, and two folders, documents and photos, both up to date"><figcaption>One window for everything: your Device ID at the top, the computers you synchronise with, and the folders you share with them. <span class="where">Synchr 0.2 on AROS x86_64 ABIv11 under QEMU.</span></figcaption></figure>
@@ -48,7 +48,9 @@
 <div class="section-heading"><h2>Why use it</h2><p class="section-lead">Synchr connects AROS to the computers you already use every day.</p></div>
 <div class="cols">
 <article><h3>Work on both sides</h3><p>Write on AROS and keep editing on your laptop, or the other way round. New, changed and deleted files go both ways. If the same file was changed on both sides before they met, nothing is lost: the other version is kept next to it as a conflict copy.</p></article>
-<article><h3>A copy of your AROS work</h3><p>Every drawer you share also lives on another computer and stays up to date as you work. A broken disk or a bad experiment on AROS no longer takes your files with it.</p></article>
+<article><h3>A copy of your AROS work</h3><p>Every drawer you share also lives on another computer and stays up to date as you work. A broken disk or a bad experiment on AROS no longer takes your files with it. Make the folder send-only and changes made on the other computer never reach AROS.</p></article>
+<article><h3>Old versions kept</h3><p>When the other computer changes or deletes a file, the version that was on AROS goes to the folder's .stversions drawer. The last five of each file stay there until you delete them.</p></article>
+<article><h3>Letters and ignored files</h3><p>File names with Polish, German, French and other letters arrive as they should, in the character set chosen in Locale prefs. A .stignore file, written as for Syncthing, keeps backups, caches and other clutter out of the exchange.</p></article>
 <article><h3>From your phone to AROS</h3><p>Photos, music or notes from a phone that runs Syncthing reach a drawer on AROS without cables, card readers or e-mailing files to yourself.</p></article>
 <article><h3>Works across networks</h3><p>The other computer does not have to be at home. Synchr finds it through Syncthing's public servers, as Syncthing does. It asks your router to open a port, speaks IPv6 and QUIC, and when a router still stands in the way, the connection goes through a relay.</p></article>
 <article><h3>Runs in the background</h3><p>Close the window and synchronising goes on. Tick "Start with the system" and it starts with AROS, without opening the window.</p></article>
@@ -70,12 +72,12 @@
 </section>
 
 <section id="get" class="section tinted"><div class="wrap get">
-<div class="section-heading"><h2>Downloads</h2><p class="section-lead">Version 0.3 is the current release. With <a href="https://github.com/tomaszstaniak/arospkg">apkg</a>, one command installs it:</p></div>
+<div class="section-heading"><h2>Downloads</h2><p class="section-lead">Version 0.4 is the current release. With <a href="https://github.com/tomaszstaniak/arospkg">apkg</a>, one command installs it:</p></div>
 <pre class="install"><code>apkg install synchr</code></pre>
 <div class="downloads">
-<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.3-r1/Synchr-0.3-r1-aros-x86_64-abiv11-pc.zip"><strong>ABIv11 distributions</strong><span>x86_64, PC</span></a>
-<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.3-r1/Synchr-0.3-r1-aros-x86_64-abiv1-pc.zip"><strong>Mainline AROS</strong><span>x86_64, ABIv1, a nightly from 2026-11-24 or later</span></a>
-<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.3-r1/Synchr-0.3-r1-aros-aarch64-abiv1-raspi.zip"><strong>Raspberry Pi</strong><span>AArch64, ABIv1, a nightly from 2026-11-24 or later, tested under QEMU only</span></a>
+<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.4-r1/Synchr-0.4-r1-aros-x86_64-abiv11-pc.zip"><strong>ABIv11 distributions</strong><span>x86_64, PC</span></a>
+<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.4-r1/Synchr-0.4-r1-aros-x86_64-abiv1-pc.zip"><strong>Mainline AROS</strong><span>x86_64, ABIv1, a nightly from 2026-11-24 or later</span></a>
+<a class="dl" href="https://github.com/tomaszstaniak/aros-synchr/releases/download/v0.4-r1/Synchr-0.4-r1-aros-aarch64-abiv1-raspi.zip"><strong>Raspberry Pi</strong><span>AArch64, ABIv1, a nightly from 2026-11-24 or later, tested under QEMU only</span></a>
 </div>
 <div class="cols">
 <article><h3>Starting it</h3><p>Unpack the archive anywhere and double-click Synchr. The ReadMe in the drawer walks through connecting the first device. On the other side you need <a href="https://syncthing.net/downloads/">Syncthing</a>.</p></article>
