@@ -18,6 +18,12 @@
  *       path Work:Documents      the folder here (to the end of the line)
  *       with office              the device it is shared with
  *       rescan 60                seconds between readings (optional)
+ *       type send-receive        or send-only (the device's changes are not
+ *                                taken), receive-only (changes made here are
+ *                                not sent); optional
+ *       versions 5               old versions kept per file in .stversions when
+ *                                the device's change replaces or deletes a
+ *                                file; 0 keeps none (optional, default 5)
  *
  * `address dynamic` (or no address line at all) leaves the address to
  * discovery: the device is found on the local network by its own
@@ -35,6 +41,8 @@
  *     quic on                    listen for QUIC on the same port (UDP) and announce it (on/off)
  *     discovery-server URL       another global discovery server (https://...)
  *     relay URL                  a relay of one's own instead of the public ones (relay://...)
+ *     charset ISO-8859-2         the character set of file names on disk (optional;
+ *                                ENV:CHARSET on AROS, UTF-8 elsewhere)
  *
  * Indentation and blank lines mean nothing; a line belongs to the
  * `device` or `folder` line before it. Names and folder IDs have no
@@ -66,7 +74,12 @@ typedef struct {
     char *path;
     size_t device; /* index into devices */
     long rescan_seconds;
+    int type;     /* CONF_SEND_RECEIVE, CONF_SEND_ONLY, CONF_RECEIVE_ONLY */
+    int versions; /* old versions kept per file; 0: none */
 } conf_folder;
+
+enum { CONF_SEND_RECEIVE = 0, CONF_SEND_ONLY, CONF_RECEIVE_ONLY };
+#define CONF_VERSIONS_DEFAULT 5
 
 #define CONF_LISTEN_DEFAULT 22000
 
@@ -76,6 +89,7 @@ typedef struct {
     int global_discovery, relays, local_announce, upnp, quic;
     char *discovery_server; /* NULL: Syncthing's */
     char *relay;            /* NULL: the public pool */
+    char *charset;          /* NULL: the system's (names.h) */
     conf_device *devices;
     size_t ndevices;
     conf_folder *folders;

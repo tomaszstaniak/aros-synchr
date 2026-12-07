@@ -1,6 +1,7 @@
 /* Destination store: name checks, collisions, replacement by rename, and an
  * interrupted write leaving the previous version intact. Runs in a fresh
  * directory under the given path (default /tmp). */
+#include "../src/names.h"
 #include "../src/store.h"
 
 #include <stdio.h>
@@ -105,11 +106,22 @@ int main(int argc, char **argv)
     CHECK(s != NULL, "open: %s", why);
 
     const char *bad[] = { "", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a/", "vol:x",
-                          "a\\b", "tab\there", "caf\xc3\xa9", ".stpoc-a.tmp", "dir/.stpoc-x",
+                          "a\\b", "tab\there", "caf\xc3", ".stversions/x", ".STIGNORE", ".stfolder", ".stpoc-a.tmp", "dir/.stpoc-x",
                           "trailing.", "trailing ",
                           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
         CHECK(store_accept(s, bad[i], 0, why, sizeof why) != 0, "accepted bad name [%zu] %s", i, bad[i]);
+
+    /* Outside ASCII: accepted when the system's set holds every character. */
+    CHECK(store_accept(s, "caf\xc3\xa9", 0, why, sizeof why) == 0, "UTF-8 name: %s", why);
+    CHECK(store_accept(s, "CAF\xc3\x89", 0, why, sizeof why) != 0, "case collision outside ASCII accepted");
+    names_set_charset("ISO-8859-1");
+    CHECK(store_accept(s, "\xc5\xbc" "aba", 0, why, sizeof why) != 0 && strstr(why, "ISO-8859-1"),
+          "a Polish letter accepted for a Latin-1 disk: %s", why);
+    CHECK(store_accept(s, "na\xc3\xafve", 0, why, sizeof why) == 0, "Latin-1 name: %s", why);
+    names_set_charset("UTF-8");
+    CHECK(store_accept(s, ".stversions-not", 0, why, sizeof why) == 0, "a name that only starts like .stversions: %s",
+          why);
 
     CHECK(store_accept(s, "sub", 1, why, sizeof why) == 0, "dir: %s", why);
     CHECK(store_accept(s, "sub/nested.txt", 0, why, sizeof why) == 0, "file: %s", why);

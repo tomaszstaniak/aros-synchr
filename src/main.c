@@ -49,6 +49,7 @@
 #include "ctlport.h"
 #include "devid.h"
 #include "engine.h"
+#include "names.h"
 #include "net.h"
 #include "prof.h"
 #include "scan.h"
@@ -242,8 +243,14 @@ static int run_engine(int argc, char **argv, const char *dir)
             ui("Configuration not usable: %s", why);
             return finish(0, "BAD_CONFIGURATION");
         }
-        plog("engine: configuration %s: %lu device(s), %lu folder(s), this device is \"%s\"", argv[4],
-             (unsigned long)c.ndevices, (unsigned long)c.nfolders, c.name);
+        if (c.charset && names_set_charset(c.charset) != 0) {
+            plog("engine: configuration %s: the character set \"%s\" is not known here", argv[4], c.charset);
+            ui("Configuration not usable: the character set \"%s\" is not known here", c.charset);
+            conf_free(&c);
+            return finish(0, "BAD_CONFIGURATION");
+        }
+        plog("engine: configuration %s: %lu device(s), %lu folder(s), this device is \"%s\"; file names in %s",
+             argv[4], (unsigned long)c.ndevices, (unsigned long)c.nfolders, c.name, names_charset());
         devs = calloc(c.ndevices ? c.ndevices : 1, sizeof *devs);
         folders = calloc(c.nfolders ? c.nfolders : 1, sizeof *folders);
         if (!devs || !folders) {
@@ -261,8 +268,15 @@ static int run_engine(int argc, char **argv, const char *dir)
                     folders[at].id = c.folders[i].id;
                     folders[at].path = c.folders[i].path;
                     folders[at].rescan_seconds = c.folders[i].rescan_seconds;
-                    plog("engine: folder \"%s\" at %s with device \"%s\", read every %ld s", c.folders[i].id,
-                         c.folders[i].path, c.devices[d].name, c.folders[i].rescan_seconds);
+                    folders[at].type = c.folders[i].type; /* CONF_* and TW_* have the same values */
+                    folders[at].versions = c.folders[i].versions;
+                    plog("engine: folder \"%s\" at %s with device \"%s\", read every %ld s, %s, %d old version(s) "
+                         "kept per file", c.folders[i].id, c.folders[i].path, c.devices[d].name,
+                         c.folders[i].rescan_seconds,
+                         c.folders[i].type == CONF_SEND_ONLY      ? "send-only"
+                         : c.folders[i].type == CONF_RECEIVE_ONLY ? "receive-only"
+                                                                  : "send and receive",
+                         c.folders[i].versions);
                     at++;
                 }
             if (at == first)
@@ -305,6 +319,7 @@ static int run_engine(int argc, char **argv, const char *dir)
         devid_format(one.peer_id, peer_text);
         plog("engine: peer %s:%ld, expected Device ID %s, folder \"%s\", folder here %s", argv[4], port, peer_text,
              argv[7], argv[8]);
+        memset(&one_folder, 0, sizeof one_folder); /* send and receive, no old versions */
         one_folder.id = argv[7];
         one_folder.path = argv[8];
         one_folder.rescan_seconds = rescan;
@@ -422,6 +437,7 @@ static int manifest(const char *folder, const char *out_path)
 int main(int argc, char **argv)
 {
     t0 = net_now();
+    names_init_system();
     for (;;) {
         if (argc > 1 && strcmp(argv[1], "--brief") == 0) {
             brief = 1;

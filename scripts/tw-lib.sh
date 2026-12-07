@@ -10,8 +10,8 @@ session() { # NAME: one session, must PASS
 }
 hashes_equal() {
     local a b
-    a=$(cd "$LOCAL" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256)
-    b=$(cd "$ST_PEER_FOLDER_DIR" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256)
+    a=$(cd "$LOCAL" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256)
+    b=$(cd "$ST_PEER_FOLDER_DIR" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256)
     [ "$a" = "$b" ] || { echo "local:"; echo "$a"; echo "peer:"; echo "$b"; fail "$1: contents differ"; }
 }
 no_conflicts() {

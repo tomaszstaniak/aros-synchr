@@ -99,8 +99,8 @@ verify)
     grep -q '"a.txt": newer version on the peer (row 3)' "$(find "$dir" -name 4-peer-edit.log)" || bad "4: not taken by row 3"
     grep -q '"a.txt" changed here: new version' "$(find "$dir" -name 6-local-edit.log)" || bad "6: local edit not found"
     tw=$(find "$dir" -type d -name tw | head -1)
-    a=$(cd "$tw" && find . -type f ! -path './.stfolder*' ! -name '*.info' | LC_ALL=C sort | xargs shasum -a 256)
-    b=$(cd "$base/tw" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256)
+    a=$(cd "$tw" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '*.info' | LC_ALL=C sort | xargs shasum -a 256)
+    b=$(cd "$base/tw" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256)
     if [ "$a" = "$b" ]; then echo "  same files and SHA-256 on both sides:"; echo "$a" | sed 's/^/    /'; else bad "contents differ"; echo "AROS:"; echo "$a"; echo "peer:"; echo "$b"; fi
     [ -z "$(find "$tw" "$base/tw" -name '*.sync-conflict-*')" ] || bad "conflict copies exist"
     ST_PEER_FOLDER_ID=tw-$tag "$P" folder-status | python3 -c 'import sys,json; d=json.load(sys.stdin); print("  peer:", d["state"], "needFiles", d["needFiles"], "pullErrors", d["pullErrors"]); sys.exit(0 if d["state"]=="idle" and d["needFiles"]==0 and d["pullErrors"]==0 else 1)' || bad "the peer is not idle with nothing needed"

@@ -135,7 +135,7 @@ watch)
         fi
         if grep -q "remote.name=$last " "$log"; then
             echo "$(date -u +%H:%M:%S) done marker after $((now - start)) s"
-            (cd "$base" && find acc multi dp -type f ! -path '*/.stfolder*' -exec shasum -a 256 {} \; | sort -k2) \
+            (cd "$base" && find acc multi dp -type f ! -path './.stfolder*' ! -path './.stversions*' -exec shasum -a 256 {} \; | sort -k2) \
                 > "$base/peer-final.sha256"
             exit 0
         fi

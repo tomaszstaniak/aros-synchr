@@ -58,7 +58,7 @@ sed -e '/^\.key /d' -e "s/<STATE>/$state_file/g" -e "s/<TAG>/$tag/g" -e "s/<PEER
     echo "staged:"
     (cd "$stage" && shasum -a 256 *)
     echo "peer folder at start:"
-    (cd "$SRC" && find . -type f ! -path './.stfolder*' -exec shasum -a 256 {} \; | sort -k2)
+    (cd "$SRC" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' -exec shasum -a 256 {} \; | sort -k2)
 } > "$evidence/host/versions-$tag.txt"
 
 cd "$AROS_VM_DIR"
@@ -136,7 +136,7 @@ while :; do
     fi
     if new_log | grep -q "remote.name=done-$tag"; then
         say "done marker seen after $((now - start)) s"
-        (cd "$SRC" && find . -type f ! -path './.stfolder*' -exec shasum -a 256 {} \; | sort -k2) > "$evidence/host/peer-final-$tag.sha256"
+        (cd "$SRC" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' -exec shasum -a 256 {} \; | sort -k2) > "$evidence/host/peer-final-$tag.sha256"
         new_log | grep "device=$short" | sed -E 's/connection=[^ ]+ //; s/connection\.[a-z]+=[^ ]+ //g' > "$evidence/host/peer-log-$tag.txt"
         sleep 10
         exit 0

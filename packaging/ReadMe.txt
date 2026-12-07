@@ -55,6 +55,50 @@ Double-click a device or a folder (or use Edit device, Change folder) to
 change it.
 
 
+Kinds of folder, old versions, ignored files
+
+In the folder's window, Kind:
+
+- Send and receive (the default): changes go both ways.
+- Send only: changes made here go to the other computer; its changes
+  are not taken here. For a copy of your AROS work kept elsewhere.
+- Receive only: the other computer's changes come here; changes made
+  here are not sent. When the other computer later changes a file that
+  was also changed here, its version wins and yours is kept next to it
+  as a conflict copy.
+
+Keep old versions (ticked for a new folder): when the other computer
+changes or deletes a file, the version that was here is moved into the
+drawer .stversions inside the folder, named like
+Letter~20261207-142500.txt. The last 5 versions of each file are kept.
+Delete them by hand when they are no longer needed. .stversions is not
+synchronised.
+
+Ignored files: a text file .stignore in the folder lists names that are
+neither sent nor taken, one pattern per line, as in Syncthing:
+
+    *.bak          every .bak file, in any drawer
+    /Cache         the drawer Cache at the top of the folder
+    // a comment
+
+* stands for any part of a name, ** also for drawers in between,
+! in front of a pattern keeps that name after all (the first pattern
+that fits decides). Capital and small letters do not matter on AROS.
+.stignore itself is not synchronised; each computer has its own. The
+change is used at the next look for changes (Read again now: at once).
+
+
+File names
+
+Names with letters outside ASCII (Polish, German, French and other
+letters) work: Synchr writes them in the system's character set, which
+Locale prefs set (ENV:CHARSET; ISO-8859-2 for Polish). A name with a
+character that set has no place for (Japanese on a Polish system, for
+example) is not synchronised; Data/engine.log names it. Two names that
+differ only in capital and small letters cannot both be kept on AROS:
+the second one is not synchronised.
+
+
 Finding and reaching the other computer
 
 With "Use Syncthing's public servers" ticked (the default), Synchr works
@@ -93,7 +137,6 @@ What it does not do yet
 - A folder is shared with one other computer. Your other computers get
   it through that one, as Syncthing passes folders on.
 - A folder holds up to 100,000 files.
-- File names with letters outside ASCII have not been tested.
 - Links and other special files are not synchronised.
 
 When the same file was changed on both sides, the other side's version is

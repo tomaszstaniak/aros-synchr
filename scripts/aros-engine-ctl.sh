@@ -157,7 +157,7 @@ verify)
     for f in a b; do
         [ -f "$base/$f/here-$f.txt" ] || bad "here-$f.txt did not reach the peer"
         has 9-list.txt "peer-$f.txt"
-        want=$(cd "$base/$f" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256 | LC_ALL=C sort -k2)
+        want=$(cd "$base/$f" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256 | LC_ALL=C sort -k2)
         [ "$(grep -v '^end ' "$got/9-manifest-$f.txt" 2> /dev/null | tr -d '\r' | LC_ALL=C sort -k2)" = "$want" ] || bad "folder $f: the guest's manifest and the peer's folder differ"
         has 9-manifest-$f.txt '^end [0-9]* files, 0 unreadable'
     done

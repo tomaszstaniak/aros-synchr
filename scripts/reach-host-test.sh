@@ -122,7 +122,7 @@ pb api PATCH "/rest/config/devices/$ME" '{"addresses":["tcp://127.0.0.1:1"]}' > 
 # it finds us through discovery and comes in through the relay.
 pc api PATCH "/rest/config/devices/$ME" '{"addresses":["tcp://127.0.0.1:22175"]}' > /dev/null
 
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 same() { [ "$(list "$W/local-$1")" = "$(list "$W/peer-$1")" ]; }
 converge() { # NAME SECONDS FOLDER...
     local name=$1 secs=$2 f ok

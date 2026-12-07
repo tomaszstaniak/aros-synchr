@@ -44,6 +44,14 @@ them is encrypted, so a relay cannot read your files.
 Synchr keeps working when you close its window, and it can start with the
 system.
 
+Each folder can send and receive, only send (a copy of your AROS work kept
+elsewhere, untouched by changes made there) or only receive. When the
+other computer changes or deletes a file, Synchr keeps the version that
+was on AROS in the folder's `.stversions` drawer, the last 5 of each
+file. A `.stignore` file in the folder lists names to leave out, written
+as for Syncthing. File names with Polish, German, French and other
+letters are written in the character set chosen in Locale prefs.
+
 ## Getting started
 
 1. Install Syncthing on your other computer or phone if it is not there
@@ -84,13 +92,16 @@ connection on AROS.
 
 ## Good to know
 
-- Try it with a test folder first. Synchronising works both ways:
-  deleting a file on one side deletes it on the other.
+- Synchronising works both ways: deleting a file on one side deletes it
+  on the other. With "Keep old versions" (on for new folders) the
+  deleted file stays in `.stversions` on AROS.
 - A folder is kept in step with one other device for now. Your other
   computers get it through that one, as described in the
   [guide](https://tomaszstaniak.github.io/aros-synchr/setup.html#more-computers).
 - A folder holds up to 100,000 files.
-- File names with letters outside ASCII have not been tested yet.
+- A name with a character that the system's character set has no place
+  for (Japanese on a Polish system, for example) is not synchronised;
+  `Data/engine.log` names it.
 - Known issue: on AROS in QEMU with the e1000 network card, the whole
   system can stop while Synchr is transferring. The rtl8139 card works.
   Please report it if you see this on a real computer.

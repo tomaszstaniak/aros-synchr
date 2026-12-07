@@ -123,11 +123,11 @@ verify)
     grep -q '"big.bin": equal to the peer.s entry; its version taken' "$(f 10-state-lost.log)" || bad "10: big.bin not found equal to the peer's entry"
     grep -q 'big.bin' "$(f 12-list.txt)" || bad "big.bin not listed here at the end"
     if [ -z "$tw" ]; then bad "no collected tw/ directory: contents not compared"; else
-    a=$(cd "$tw" && find . -type f ! -path './.stfolder*' ! -name '*.info' ! -name big.bin | LC_ALL=C sort | xargs shasum -a 256)
-    b=$(cd "$base/tw" && find . -type f ! -path './.stfolder*' ! -name big.bin | LC_ALL=C sort | xargs shasum -a 256)
+    a=$(cd "$tw" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '*.info' ! -name big.bin | LC_ALL=C sort | xargs shasum -a 256)
+    b=$(cd "$base/tw" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name big.bin | LC_ALL=C sort | xargs shasum -a 256)
     if [ "$a" = "$b" ]; then echo "  same files and SHA-256 on both sides (big.bin by its blocks, step 10):"; echo "$a" | sed 's/^/    /'; else bad "contents differ"; echo "AROS:"; echo "$a"; echo "peer:"; echo "$b"; fi
-    da=$(cd "$tw" && find . -type d ! -path './.stfolder*' | LC_ALL=C sort)
-    db=$(cd "$base/tw" && find . -type d ! -path './.stfolder*' | LC_ALL=C sort)
+    da=$(cd "$tw" && find . -type d ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort)
+    db=$(cd "$base/tw" && find . -type d ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort)
     [ "$da" = "$db" ] || bad "directories differ (AROS: $da; peer: $db)"
     [ -z "$(find "$tw" -name '.stpoc-*')" ] || bad "temporary files left: $(find "$tw" -name '.stpoc-*')"
     fi

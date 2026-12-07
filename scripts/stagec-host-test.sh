@@ -44,8 +44,8 @@ at() { # FILE SECONDS-FROM-NOW: set the modification time
 peer_scan() { "$PEERCTL" scan > /dev/null; sleep 3; }
 dirs_equal() {
     local a b
-    a=$(cd "$LOCAL" && find . -type d ! -path './.stfolder*' | LC_ALL=C sort)
-    b=$(cd "$P" && find . -type d ! -path './.stfolder*' | LC_ALL=C sort)
+    a=$(cd "$LOCAL" && find . -type d ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort)
+    b=$(cd "$P" && find . -type d ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort)
     [ "$a" = "$b" ] || { echo "local: $a"; echo "peer: $b"; fail "$1: directories differ"; }
 }
 conflicts() { # DIR: number of conflict copies
@@ -209,5 +209,5 @@ tail -1 "$W/c12-no-marker.log" | grep -q 'FOLDER_UNAVAILABLE' || fail "c12: $(ta
 mv "$W/stfolder-aside" "$LOCAL/.stfolder"
 converged c12
 
-echo "  files: $(cd "$LOCAL" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | tr '\n' ' ')"
+echo "  files: $(cd "$LOCAL" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | tr '\n' ' ')"
 echo "PASS: stage C host test"

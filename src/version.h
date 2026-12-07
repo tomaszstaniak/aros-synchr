@@ -5,6 +5,6 @@
 #define ST_VERSION_H
 
 #define SYNCHR_CLIENT_NAME "synchr"
-#define SYNCHR_VERSION "0.3"
+#define SYNCHR_VERSION "0.4"
 
 #endif

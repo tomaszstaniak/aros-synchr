@@ -37,7 +37,7 @@ cmd=${1:?setup, drive or verify}
 tag=${2:?tag}
 base="$ST_ACCEPT_DIR/$tag"
 export ST_PEER_FOLDER_ID=tw-$tag ST_PEER_FOLDER_DIR=$base/tw ST_PEER_FOLDER_LABEL=tw-$tag ST_PEER_FOLDER_TYPE=sendreceive
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 
 case "$cmd" in
 setup)

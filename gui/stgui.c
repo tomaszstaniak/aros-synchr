@@ -53,8 +53,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GUI_VERSION "0.3"
-#define GUI_DATE "28.11.2026"
+#define GUI_VERSION "0.4"
+#define GUI_DATE "07.12.2026"
 #define ENGINE_NAME "SynchrEngine"
 #define START_ICON "SYS:WBStartup/Synchr"
 #define TICK_SECONDS 2
@@ -73,7 +73,8 @@ enum {
 
 static Object *app, *win, *devlist, *follist, *status, *idtext, *namestr, *autostart, *public_servers;
 static Object *devwin, *dname, *did, *daddr, *dport;
-static Object *folwin, *fid, *fpath, *fwith;
+static Object *folwin, *fid, *fpath, *fwith, *fkind, *fversions;
+static const char *fol_kinds[] = { "Send and receive", "Send only", "Receive only", NULL };
 static Object *askgroup, *asklist;
 
 /* What waits for an answer: devices that asked to connect (the engine's
@@ -501,7 +502,9 @@ static void take_status(char *text)
                 if (conflicts && o < cap)
                     o += (size_t)snprintf(s + o, cap - o, "; %ld conflict copies", conflicts);
                 if ((held || failed) && o < cap)
-                    snprintf(s + o, cap - o, "; %ld not synchronised", held + failed);
+                    o += (size_t)snprintf(s + o, cap - o, "; %ld not synchronised", held + failed);
+                if (C.folders[i].type != CONF_SEND_RECEIVE && o < cap)
+                    snprintf(s + o, cap - o, " (%s)", C.folders[i].type == CONF_SEND_ONLY ? "send only" : "receive only");
             }
         }
     }
@@ -716,6 +719,11 @@ static int make_folder(const char *path)
 static void add_folder(void)
 {
     const char *id = text_of(fid), *path = text_of(fpath);
+    IPTR kind = 0, keep_versions = 0;
+    get(fkind, MUIA_Cycle_Active, &kind);
+    get(fversions, MUIA_Selected, &keep_versions);
+    if (kind > CONF_RECEIVE_ONLY)
+        kind = CONF_SEND_RECEIVE;
     LONG a = -1;
     get(devlist, MUIA_List_Active, &a);
     if (edit_fol >= 0 && (size_t)edit_fol < C.nfolders)
@@ -764,6 +772,8 @@ static void add_folder(void)
         free(f->path);
         f->id = i2;
         f->path = p2;
+        f->type = (int)kind;
+        f->versions = !keep_versions ? 0 : f->versions > 0 ? f->versions : CONF_VERSIONS_DEFAULT;
         set(folwin, MUIA_Window_Open, FALSE);
         say("Folder %s changed", id);
         long keep = edit_fol;
@@ -788,6 +798,8 @@ static void add_folder(void)
     nf[C.nfolders].path = p2;
     nf[C.nfolders].device = (size_t)a;
     nf[C.nfolders].rescan_seconds = CONF_RESCAN_DEFAULT;
+    nf[C.nfolders].type = (int)kind;
+    nf[C.nfolders].versions = keep_versions ? CONF_VERSIONS_DEFAULT : 0;
     C.nfolders++;
     set(folwin, MUIA_Window_Open, FALSE);
     if (fol_from_request)
@@ -873,6 +885,8 @@ static void open_folder(long i)
     set(fwith, MUIA_Text_Contents, (IPTR)C.devices[a].name);
     set(fid, MUIA_String_Contents, (IPTR)(i >= 0 ? C.folders[i].id : ""));
     set(fpath, MUIA_String_Contents, (IPTR)(i >= 0 ? C.folders[i].path : ""));
+    set(fkind, MUIA_Cycle_Active, i >= 0 ? C.folders[i].type : CONF_SEND_RECEIVE);
+    set(fversions, MUIA_Selected, i >= 0 ? C.folders[i].versions > 0 : TRUE);
     set(folwin, MUIA_Window_Open, TRUE);
     set(folwin, MUIA_Window_ActiveObject, (IPTR)fid);
 }
@@ -1392,10 +1406,22 @@ int main(int argc, char **argv)
                         ASLFR_TitleText, (IPTR)"Drawer to synchronise",
                         ASLFR_DrawersOnly, TRUE,
                     End,
+                    Child, Label2("Kind"),
+                    Child, fkind = CycleObject, MUIA_Cycle_Entries, (IPTR)fol_kinds, MUIA_CycleChain, 1, End,
+                    Child, Label2("Old versions"),
+                    Child, HGroup,
+                        Child, fversions = MUI_MakeObject(MUIO_Checkmark, (IPTR)"Keep _old versions"),
+                        Child, LLabel1("Keep _old versions (the last 5, in .stversions)"),
+                        Child, HSpace(0),
+                    End,
                 End,
                 Child, TextObject, MUIA_Text_Contents,
                     (IPTR)"The folder ID must be the same as on the other device\n"
-                          "(there: the folder's Edit window, Folder ID).", End,
+                          "(there: the folder's Edit window, Folder ID).\n"
+                          "Send only: changes from the other device are not taken.\n"
+                          "Receive only: changes made here are not sent.\n"
+                          "Old versions: the last 5 versions of a file that the other\n"
+                          "device changed or deleted stay in the drawer .stversions.", End,
                 Child, HGroup,
                     Child, bfolok = button("_OK"),
                     Child, HSpace(0),

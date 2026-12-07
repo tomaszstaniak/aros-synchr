@@ -1,6 +1,7 @@
 #include "store.h"
 
 #include "absent.h"
+#include "names.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TEMP_PREFIX ".stpoc-"
@@ -23,12 +26,14 @@ struct entry {
 
 struct store {
     char *root;
+    int keep_versions;
     struct entry *entries;
     size_t n, cap;
 };
 
 struct store_file {
     store *s;
+    char *name;
     FILE *fp;
     char *final_path, *temp_path, *old_path;
     int64_t written;
@@ -73,6 +78,18 @@ static char *join(const char *a, const char *b)
     char *p = malloc(n);
     if (p)
         snprintf(p, n, "%s%s%s", a, sep, b);
+    return p;
+}
+
+/* root + a name of the index, in the disk's character set (names.h).
+ * NULL when out of memory or the name cannot be written here. */
+static char *djoin(const char *root, const char *name)
+{
+    char *d = names_to_disk(name);
+    if (!d)
+        return NULL;
+    char *p = join(root, d);
+    free(d);
     return p;
 }
 
@@ -134,8 +151,8 @@ static int check_component(const char *c, size_t len, char *why, size_t why_len)
         why_set(why, why_len, "'.' or '..' component");
         return -1;
     }
-    if (len > STORE_MAX_COMPONENT) {
-        why_set(why, why_len, "component longer than %d bytes", STORE_MAX_COMPONENT);
+    if (len > 4 * STORE_MAX_COMPONENT) {
+        why_set(why, why_len, "component longer than %d characters", STORE_MAX_COMPONENT);
         return -1;
     }
     if (len >= strlen(TEMP_PREFIX) && prefix_ci(c, TEMP_PREFIX)) {
@@ -145,10 +162,9 @@ static int check_component(const char *c, size_t len, char *why, size_t why_len)
     for (size_t i = 0; i < len; i++) {
         unsigned char ch = (unsigned char)c[i];
         /* ':' separates a volume or assign on AROS, '\\' is a separator on
-         * other systems, control characters are not portable, and names
-         * outside ASCII would need a decision about encoding on AROS that
-         * this PoC does not make. */
-        if (ch < 0x20 || ch >= 0x7f || ch == ':' || ch == '\\') {
+         * other systems, and control characters are not portable. Bytes
+         * from 0x80 are UTF-8, checked as a whole in store_accept. */
+        if (ch < 0x20 || ch == 0x7f || ch == ':' || ch == '\\') {
             why_set(why, why_len, "unsupported character 0x%02x", ch);
             return -1;
         }
@@ -158,15 +174,6 @@ static int check_component(const char *c, size_t len, char *why, size_t why_len)
         return -1;
     }
     return 0;
-}
-
-static char *fold(const char *p)
-{
-    char *f = strdup(p);
-    for (char *q = f; q && *q; q++)
-        if (*q >= 'A' && *q <= 'Z')
-            *q = (char)(*q - 'A' + 'a');
-    return f;
 }
 
 int store_accept(store *s, const char *name, int is_dir, char *why, size_t why_len)
@@ -189,8 +196,44 @@ int store_accept(store *s, const char *name, int is_dir, char *why, size_t why_l
             break;
         c = e + 1;
     }
+    /* Syncthing's own files at the root are never synchronised. */
+    {
+        size_t fl = strcspn(name, "/");
+        static const char *const internal[] = { ".stfolder", ".stversions", ".stignore" };
+        for (size_t i = 0; i < sizeof internal / sizeof *internal; i++)
+            if (fl == strlen(internal[i]) && prefix_ci(name, internal[i])) {
+                why_set(why, why_len, "%s is Syncthing's own and not synchronised", internal[i]);
+                return -1;
+            }
+    }
+    /* Written on disk in the system's character set: every character must
+     * have a place in it, and each part must still fit the length limit. */
+    {
+        if (!names_utf8_valid(name, len)) {
+            why_set(why, why_len, "the name is not valid UTF-8");
+            return -1;
+        }
+        char *d = names_to_disk(name);
+        if (!d) {
+            why_set(why, why_len, "a character in the name has no place in this system's character set (%s)",
+                    names_charset());
+            return -1;
+        }
+        for (char *c = d; *c;) {
+            size_t cl = strcspn(c, "/");
+            if (cl > STORE_MAX_COMPONENT) {
+                free(d);
+                why_set(why, why_len, "component longer than %d characters", STORE_MAX_COMPONENT);
+                return -1;
+            }
+            c += cl;
+            if (*c)
+                c++;
+        }
+        free(d);
+    }
 
-    char *f = fold(name);
+    char *f = names_fold(name);
     if (!f) {
         why_set(why, why_len, "out of memory");
         return -1;
@@ -209,12 +252,12 @@ int store_accept(store *s, const char *name, int is_dir, char *why, size_t why_l
         }
         /* A registered file cannot also be a parent directory, and the
          * other way round. */
-        if (!e->is_dir && el < len && strncmp(f, e->folded, el) == 0 && f[el] == '/') {
+        if (!e->is_dir && el < strlen(f) && strncmp(f, e->folded, el) == 0 && f[el] == '/') {
             why_set(why, why_len, "a parent is the file \"%s\"", e->exact);
             free(f);
             return -1;
         }
-        if (!is_dir && len < el && strncmp(e->folded, f, len) == 0 && e->folded[len] == '/') {
+        if (!is_dir && strlen(f) < el && strncmp(e->folded, f, strlen(f)) == 0 && e->folded[strlen(f)] == '/') {
             why_set(why, why_len, "is a parent of \"%s\"", e->exact);
             free(f);
             return -1;
@@ -256,7 +299,7 @@ static int check_no_links(store *s, const char *rel, char *why, size_t why_len)
             continue;
         char save = *p;
         *p = 0;
-        char *full = join(s->root, path);
+        char *full = djoin(s->root, path);
         struct stat st;
         if (!full) {
             why_set(why, why_len, "out of memory");
@@ -314,7 +357,7 @@ static int make_dirs(store *s, const char *rel, int files_parent, char *why, siz
         if (*p == '/' || p == end) {
             char save = *p;
             *p = 0;
-            char *full = join(s->root, path);
+            char *full = djoin(s->root, path);
             if (!full) {
                 free(path);
                 return -1;
@@ -340,7 +383,7 @@ int store_local_kind(store *s, const char *name)
     char why[64];
     if (check_no_links(s, name, why, sizeof why) != 0)
         return -1;
-    char *full = join(s->root, name);
+    char *full = djoin(s->root, name);
     struct stat st;
     int r = full ? lstat(full, &st) : -1;
     int e = errno;
@@ -357,7 +400,7 @@ int store_local_kind(store *s, const char *name)
 
 char *store_full_path(store *s, const char *name)
 {
-    return join(s->root, name);
+    return djoin(s->root, name);
 }
 
 int store_mkdir(store *s, const char *name, char *why, size_t why_len)
@@ -396,6 +439,150 @@ static char *sibling(const char *final_path, const char *suffix)
     return p;
 }
 
+void store_set_versions(store *s, int keep)
+{
+    s->keep_versions = keep < 0 ? 0 : keep;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Deletes the oldest versions of one file beyond the number kept. dir is
+ * the directory under .stversions on disk, head and tail the parts of the
+ * name around the time tag (disk form). */
+static void prune_versions(store *s, const char *dir, const char *head, const char *tail)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    char **v = NULL;
+    size_t n = 0, cap = 0, hl = strlen(head), tl = strlen(tail);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l != hl + STORE_VERSION_TAG + tl || strncmp(de->d_name, head, hl) != 0
+            || strcmp(de->d_name + hl + STORE_VERSION_TAG, tail) != 0)
+            continue;
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            char **nv = realloc(v, nc * sizeof *nv);
+            if (!nv)
+                break;
+            v = nv;
+            cap = nc;
+        }
+        if (!(v[n] = strdup(de->d_name)))
+            break;
+        n++;
+    }
+    closedir(d);
+    qsort(v, n, sizeof *v, cmp_names); /* the tag sorts by time */
+    for (size_t i = 0; i < n; i++) {
+        if (n - i > (size_t)s->keep_versions) {
+            char *p = join(dir, v[i]);
+            if (p && kind_at(p) == 1)
+                remove(p);
+            free(p);
+        }
+        free(v[i]);
+    }
+    free(v);
+}
+
+/* Moves the previous version of name (now at old_path, moved aside) into
+ * .stversions as name~YYYYMMDD-HHMMSS.ext, Syncthing's simple versioning.
+ * 0 kept, -1 not (why says why; the caller deletes it as before). */
+static int keep_version(store *s, const char *name, const char *old_path, char *why, size_t why_len)
+{
+    char tag[32];
+    time_t now = time(NULL);
+    struct tm *lt = localtime(&now);
+    if (!lt || strftime(tag, sizeof tag, "~%Y%m%d-%H%M%S", lt) != STORE_VERSION_TAG) {
+        why_set(why, why_len, "no time for the version name");
+        return -1;
+    }
+    const char *base = strrchr(name, '/');
+    size_t dirlen = base ? (size_t)(base - name + 1) : 0;
+    base = name + dirlen;
+    const char *dot = strrchr(base, '.');
+    if (!dot || dot == base)
+        dot = base + strlen(base);
+    size_t vl = strlen(STORE_VERSIONS_DIR) + 1 + strlen(name) + STORE_VERSION_TAG + 1;
+    char *vrel = malloc(vl);
+    if (!vrel) {
+        why_set(why, why_len, "out of memory");
+        return -1;
+    }
+    snprintf(vrel, vl, "%s/%.*s%s%s", STORE_VERSIONS_DIR, (int)(dot - name), name, tag, dot);
+    char *vpath = NULL, *dhead = NULL, *dtail = NULL, *ddir = NULL;
+    int rc = -1;
+    if (check_no_links(s, vrel, why, why_len) != 0 || make_dirs(s, vrel, 1, why, why_len) != 0)
+        goto out;
+    if (!(vpath = djoin(s->root, vrel))) {
+        why_set(why, why_len, "out of memory");
+        goto out;
+    }
+    if (kind_at(vpath) == 1)
+        remove(vpath); /* a version from the same second */
+    if (do_rename(old_path, vpath) != 0) {
+        why_set(why, why_len, "cannot move it to %s (errno %d)", vpath, errno);
+        goto out;
+    }
+    rc = 0;
+    /* The directory and the two parts of the name, in disk form. */
+    {
+        char *h = malloc((size_t)(dot - base) + 1);
+        if (h) {
+            memcpy(h, base, (size_t)(dot - base));
+            h[dot - base] = 0;
+            dhead = names_to_disk(h);
+            free(h);
+        }
+        dtail = names_to_disk(dot);
+        char *sl = strrchr(vpath, '/');
+        if (sl && (ddir = malloc((size_t)(sl - vpath) + 1))) {
+            memcpy(ddir, vpath, (size_t)(sl - vpath));
+            ddir[sl - vpath] = 0;
+        }
+        if (dhead && dtail && ddir)
+            prune_versions(s, ddir, dhead, dtail);
+    }
+out:
+    free(vrel);
+    free(vpath);
+    free(dhead);
+    free(dtail);
+    free(ddir);
+    return rc;
+}
+
+/* The previous version is no longer needed under its name: kept as a
+ * version, or deleted. why is set when it stays where it is. */
+static void retire_old(store *s, const char *name, const char *old_path, char *why, size_t why_len)
+{
+    char vwhy[600];
+    why[0] = 0;
+    if (s->keep_versions > 0 && name) {
+        if (keep_version(s, name, old_path, vwhy, sizeof vwhy) == 0)
+            return;
+    } else {
+        vwhy[0] = 0;
+    }
+#ifdef STORE_TEST_HOOKS
+    if (store_test_keep_old)
+        errno = EBUSY;
+    else
+#endif
+        remove(old_path);
+    if (kind_at(old_path) != 0)
+        why_set(why, why_len, "the previous version could not be deleted (errno %d, in use?); it is kept as %s",
+                errno, old_path);
+    else if (vwhy[0])
+        why_set(why, why_len, "no old version kept: %s", vwhy);
+}
+
 store_file *store_begin(store *s, const char *name, char *why, size_t why_len)
 {
     if (check_no_links(s, name, why, why_len) != 0 || make_dirs(s, name, 1, why, why_len) != 0
@@ -405,10 +592,11 @@ store_file *store_begin(store *s, const char *name, char *why, size_t why_len)
     if (!f)
         return NULL;
     f->s = s;
-    f->final_path = join(s->root, name);
+    f->name = strdup(name);
+    f->final_path = djoin(s->root, name);
     f->temp_path = f->final_path ? sibling(f->final_path, ".tmp") : NULL;
     f->old_path = f->final_path ? sibling(f->final_path, ".old") : NULL;
-    if (!f->temp_path || !f->old_path) {
+    if (!f->name || !f->temp_path || !f->old_path) {
         why_set(why, why_len, "out of memory");
         store_abandon(f);
         return NULL;
@@ -566,16 +754,7 @@ int store_commit(store_file *f, store_check_fn check, void *ctx, int *replaced, 
      * (on AROS: still open somewhere), it stays, and the caller is told:
      * whatever is written to it through that handle is not lost, and the
      * next run finds the copy and keeps it (store_recover). */
-    why[0] = 0;
-#ifdef STORE_TEST_HOOKS
-    if (store_test_keep_old)
-        errno = EBUSY;
-    else
-#endif
-        remove(f->old_path);
-    if (kind_at(f->old_path) != 0)
-        why_set(why, why_len, "the previous version could not be deleted (errno %d, in use?); it is kept as %s",
-                errno, f->old_path);
+    retire_old(f->s, f->name, f->old_path, why, why_len);
     rc = 0;
 out:
     store_abandon(f);
@@ -601,7 +780,7 @@ int store_commit_conflict(store_file *f, const char *conflict_name, int *replace
         goto out;
     }
     if (k == 1) {
-        if (!(cpath = join(f->s->root, conflict_name))) {
+        if (!(cpath = djoin(f->s->root, conflict_name))) {
             why_set(why, why_len, "out of memory");
             remove(f->temp_path);
             goto out;
@@ -641,7 +820,7 @@ int store_remove_file(store *s, const char *name, store_check_fn check, void *ct
 {
     if (check_no_links(s, name, why, why_len) != 0)
         return -1;
-    char *final = join(s->root, name);
+    char *final = djoin(s->root, name);
     char *old = final ? sibling(final, ".old") : NULL;
     int rc = -1;
     if (!old) {
@@ -679,10 +858,14 @@ int store_remove_file(store *s, const char *name, store_check_fn check, void *ct
         }
         goto out;
     }
-    why[0] = 0;
-    remove(old);
-    if (kind_at(old) != 0)
-        why_set(why, why_len, "%s could not be deleted (errno %d, in use?); it is kept as %s", final, errno, old);
+    if (s->keep_versions > 0) {
+        retire_old(s, name, old, why, why_len);
+    } else {
+        why[0] = 0;
+        remove(old);
+        if (kind_at(old) != 0)
+            why_set(why, why_len, "%s could not be deleted (errno %d, in use?); it is kept as %s", final, errno, old);
+    }
     rc = 0;
 out:
     free(final);
@@ -694,7 +877,7 @@ int store_rename_conflict(store *s, const char *name, const char *conflict_name,
 {
     if (check_no_links(s, name, why, why_len) != 0 || check_no_links(s, conflict_name, why, why_len) != 0)
         return -1;
-    char *final = join(s->root, name), *cpath = join(s->root, conflict_name);
+    char *final = djoin(s->root, name), *cpath = djoin(s->root, conflict_name);
     int rc = -1;
     if (!final || !cpath) {
         why_set(why, why_len, "out of memory");
@@ -720,7 +903,7 @@ int store_remove_dir(store *s, const char *name, char *why, size_t why_len)
 {
     if (check_no_links(s, name, why, why_len) != 0)
         return -1;
-    char *path = join(s->root, name);
+    char *path = djoin(s->root, name);
     int rc = -1;
     if (!path) {
         why_set(why, why_len, "out of memory");
@@ -758,7 +941,7 @@ int store_remove_temp(store *s, const char *name, char *why, size_t why_len)
     }
     if (check_no_links(s, name, why, why_len) != 0)
         return -1;
-    char *path = join(s->root, name);
+    char *path = djoin(s->root, name);
     int rc = -1;
     if (!path)
         why_set(why, why_len, "out of memory");
@@ -776,7 +959,7 @@ int store_recover(store *s, const char *name, char *why, size_t why_len)
 {
     if (check_no_links(s, name, why, why_len) != 0)
         return -1;
-    char *final = join(s->root, name);
+    char *final = djoin(s->root, name);
     char *old = final ? sibling(final, ".old") : NULL;
     int rc = 0;
     if (!old) {
@@ -805,7 +988,7 @@ int store_discard_old(store *s, const char *name, char *why, size_t why_len)
 {
     if (check_no_links(s, name, why, why_len) != 0)
         return -1;
-    char *final = join(s->root, name);
+    char *final = djoin(s->root, name);
     char *old = final ? sibling(final, ".old") : NULL;
     int rc = 0;
     if (!old) {
@@ -822,7 +1005,7 @@ int store_discard_old(store *s, const char *name, char *why, size_t why_len)
 
 char *store_old_path(store *s, const char *name)
 {
-    char *final = join(s->root, name);
+    char *final = djoin(s->root, name);
     char *old = final ? sibling(final, ".old") : NULL;
     free(final);
     return old;
@@ -847,6 +1030,7 @@ void store_abandon(store_file *f)
         return;
     if (f->fp)
         fclose(f->fp);
+    free(f->name);
     free(f->final_path);
     free(f->temp_path);
     free(f->old_path);

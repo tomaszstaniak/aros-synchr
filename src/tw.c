@@ -3,6 +3,8 @@
 #include "db.h"
 #include "decide.h"
 #include "finfo.h"
+#include "ignore.h"
+#include "names.h"
 #include "scan.h"
 #include "state.h"
 
@@ -41,7 +43,14 @@
 /* db_entry.status of our records */
 enum { TS_OK = 0, TS_UNKNOWN, TS_PROVISIONAL, TS_HELD };
 /* db_entry.status of the peer's entries */
-enum { PS_OPEN = 0, PS_BLOCKED, PS_DEFERRED /* arrived during a scan: decided when it ends */ };
+enum {
+    PS_OPEN = 0,
+    PS_BLOCKED,
+    PS_DEFERRED,  /* arrived during a scan: decided when it ends */
+    PS_IGNORED,   /* matches .stignore: decided again when the patterns change */
+    PS_NOT_TAKEN  /* a change of the peer's that a send-only folder does not take */
+};
+static int peer_settled(int st) { return st == PS_BLOCKED || st == PS_IGNORED || st == PS_NOT_TAKEN; }
 
 /* A scan in progress (rescan_step). */
 enum { RS_IDLE = 0, RS_LIST, RS_OBSERVE, RS_HASH, RS_MISSING };
@@ -80,6 +89,9 @@ struct tw {
     net_ms next_rescan;
     int hash_policy, trust_dates;
     long slice_ms;       /* 0: a scan runs to its end in one call */
+    int type;            /* TW_SEND_RECEIVE, TW_SEND_ONLY, TW_RECEIVE_ONLY */
+    ign *ign;            /* .stignore; never NULL after tw_prepare_begin */
+    int ign_reload;      /* the patterns changed: the peer's ignored entries are decided again */
     int (*stop)(void);
     struct rescan rs;
 
@@ -176,6 +188,7 @@ tw *tw_new(const tw_config *c)
     t->stop = c->stop;
     t->next_id = c->id_base + 1;
     t->pending = c->pending;
+    t->type = c->folder_type;
     return t;
 }
 
@@ -221,6 +234,7 @@ void tw_free(tw *t)
     free(t->present);
     db_free(&t->d);
     db_free(&t->peer);
+    ign_free(t->ign);
     free(t->peer_path);
     free(t->folder);
     free(t->root);
@@ -238,7 +252,7 @@ void tw_get_session_stats(const tw *t, tw_stats *o)
     D(local_new); D(local_changed); D(local_deleted); D(deleted_here); D(conflicts); D(dirs_kept);
     D(leftovers_removed); D(leftovers_restored); D(downloaded); D(dirs_made); D(recorded); D(adopted);
     D(served_blocks); D(refused_requests); D(held); D(unsupported); D(rejected); D(failed); D(announced);
-    D(state_saves); D(state_failures); D(bytes_in); D(bytes_out);
+    D(state_saves); D(state_failures); D(bytes_in); D(bytes_out); D(ignored); D(not_taken);
 #undef D
 }
 
@@ -684,6 +698,75 @@ void tw_cc_self(const tw *t, uint64_t *index_id, int64_t *max_sequence)
 
 /* ---- reading the folder ---- */
 
+static int ignored(const tw *t, const char *name)
+{
+    return t->ign && ign_match(t->ign, name);
+}
+
+static int scan_filter(void *ctx, const char *name, int is_dir)
+{
+    tw *t = ctx;
+    if (!ignored(t, name))
+        return 0;
+    return is_dir && ign_has_negations(t->ign) ? 2 : 1;
+}
+
+/* Our record of name published again with the invalid flag set or
+ * cleared: same version, new sequence. Invalid means not offered: the
+ * name is ignored here, or it is a change made in a receive-only folder
+ * (Syncthing announces both the same way, and the peer leaves them out). */
+static void set_invalid(tw *t, const char *name, int invalid)
+{
+    db_entry *e = db_find(&t->d, name);
+    if (!e || e->f.invalid == invalid)
+        return;
+    finfo nf;
+    if (finfo_copy(&nf, &e->f) != 0) {
+        t->state_lost = 1;
+        return;
+    }
+    nf.invalid = invalid;
+    int64_t ds = e->disk_size, dm = e->disk_mtime_s;
+    int32_t dn = e->disk_mtime_ns;
+    unsigned fl = e->flags;
+    int st = e->status;
+    db_entry *ne = put_record(t, &nf);
+    finfo_free(&nf);
+    if (!ne)
+        return;
+    ne->disk_size = ds;
+    ne->disk_mtime_s = dm;
+    ne->disk_mtime_ns = dn;
+    ne->flags = fl;
+    ne->status = st;
+    t->log("scan: \"%s\" %s: sequence %lld", name,
+           invalid ? (ignored(t, name) ? "is ignored now; announced as not synchronised"
+                                       : "changed here in a receive-only folder; not offered")
+                   : "is synchronised again",
+           (long long)ne->f.sequence);
+}
+
+/* Reads .stignore again when it changed (or the first time). */
+static void load_ignores(tw *t)
+{
+    if (t->ign && !ign_changed(t->ign, t->root))
+        return;
+    ign *g = ign_load(t->root);
+    if (!g)
+        return; /* out of memory: the old patterns stay */
+    if (t->ign)
+        t->ign_reload = 1;
+    ign_free(t->ign);
+    t->ign = g;
+    if (ign_count(g) || ign_skipped(g))
+        t->log("ignore: %lu pattern(s) from .stignore%s%s%s", (unsigned long)ign_count(g),
+               ign_skipped(g) ? "; line(s) not used, first: " : "", ign_skipped(g) ? ign_problem(g) : "", "");
+    else if (t->ign_reload)
+        t->log("ignore: no patterns now");
+    if (ign_skipped(g))
+        UI(t, "  .stignore: %s", ign_problem(g));
+}
+
 static void set_disk(db_entry *e, const scan_item *it)
 {
     e->disk_size = it->size;
@@ -724,12 +807,18 @@ static int observe_pre(tw *t, const char *name, const scan_item *it, int64_t *ms
         return OBS_DONE;
     }
     if (e && !e->f.deleted && is_dir) {
+        if (e->f.invalid && t->type != TW_RECEIVE_ONLY) {
+            set_invalid(t, name, 0);
+            if (!(e = db_find(&t->d, name)))
+                return OBS_DONE;
+        }
         if (e->status != TS_PROVISIONAL)
             e->status = TS_OK;
         return OBS_DONE;
     }
     if (t->trust_dates && e && !e->f.deleted && e->disk_size == it->size && e->disk_mtime_s == it->mtime_s
-        && e->disk_mtime_ns == it->mtime_ns && !(e->flags & DB_HASH_NEXT)) {
+        && e->disk_mtime_ns == it->mtime_ns && !(e->flags & DB_HASH_NEXT)
+        && !(e->f.invalid && t->type != TW_RECEIVE_ONLY)) {
         if (e->status != TS_PROVISIONAL)
             e->status = TS_OK;
         return OBS_DONE;
@@ -788,6 +877,8 @@ static void observe_post(tw *t, const char *name, const scan_item *it, int64_t n
             if (e->status != TS_PROVISIONAL)
                 e->status = TS_OK;
             finfo_free(&nf);
+            if (e->f.invalid && t->type != TW_RECEIVE_ONLY)
+                set_invalid(t, name, 0);
             return;
         }
     }
@@ -803,6 +894,7 @@ static void observe_post(tw *t, const char *name, const scan_item *it, int64_t n
     nf.modified_s = ms;
     nf.modified_ns = mns;
     nf.modified_by = t->me;
+    nf.invalid = t->type == TW_RECEIVE_ONLY; /* a receive-only folder does not offer its changes */
     if (e && vv_copy(&nf.version, &e->f.version) != 0) {
         finfo_free(&nf);
         t->state_lost = 1;
@@ -828,12 +920,12 @@ static void observe_post(tw *t, const char *name, const scan_item *it, int64_t n
     if (was_live) {
         t->stats.local_changed++;
         t->log("scan: \"%s\" changed here: new version, sequence %lld", name, (long long)ne->f.sequence);
-        UI(t, "  local  %-30s changed here, will be sent", name);
+        UI(t, "  local  %-30s changed here%s", name, ne->f.invalid ? " (receive-only: not sent)" : ", will be sent");
     } else {
         t->stats.local_new++;
         t->log("scan: \"%s\" new here (%s): sequence %lld%s", name, is_dir ? "directory" : "file",
                (long long)ne->f.sequence, provisional ? ", version provisional until the peer's index is here" : "");
-        UI(t, "  local  %-30s new here, will be sent", name);
+        UI(t, "  local  %-30s new here%s", name, ne->f.invalid ? " (receive-only: not sent)" : ", will be sent");
     }
 }
 
@@ -874,6 +966,7 @@ static void publish_deletion(tw *t, const char *name, int64_t now)
         t->state_lost = 1;
         return;
     }
+    nf.invalid = t->type == TW_RECEIVE_ONLY;
     db_entry *ne = put_record(t, &nf);
     finfo_free(&nf);
     if (!ne)
@@ -886,7 +979,7 @@ static void publish_deletion(tw *t, const char *name, int64_t now)
     t->stats.local_deleted++;
     t->log("scan: \"%s\" deleted here (%s): new version, sequence %lld", name, is_dir ? "directory" : "file",
            (long long)ne->f.sequence);
-    UI(t, "  local  %-30s deleted here, will be sent", name);
+    UI(t, "  local  %-30s deleted here%s", name, ne->f.invalid ? " (receive-only: not sent)" : ", will be sent");
 }
 
 /* Before the first scan's results are used: what an interrupted run left.
@@ -950,11 +1043,31 @@ static const char *rescan_finish(tw *t)
     scan_result *sr = &rs->sr;
     int64_t now = rs->now;
     long missing = 0;
-    char **gone = NULL;
-    size_t ngone = 0;
+    char **gone = NULL, **flip = NULL;
+    size_t ngone = 0, nflip = 0;
     for (size_t i = 0; i < t->d.n; i++) {
         db_entry *e = &t->d.e[i];
-        if (e->f.deleted || scan_find(sr, e->f.name))
+        int to_flip;
+        if (e->f.deleted || scan_find(sr, e->f.name)) {
+            /* A deletion made while the folder was receive-only is
+             * offered once it no longer is. */
+            to_flip = e->f.deleted && e->f.invalid && t->type != TW_RECEIVE_ONLY && !ignored(t, e->f.name);
+        } else {
+            /* Not listed because ignored now: not a deletion. */
+            to_flip = ignored(t, e->f.name) && !e->f.invalid;
+        }
+        if (to_flip) {
+            char **nf = realloc(flip, (nflip + 1) * sizeof *nf);
+            if (!nf || !(nf[nflip] = strdup(e->f.name))) {
+                flip = nf ? nf : flip;
+                t->state_lost = 1;
+                break;
+            }
+            flip = nf;
+            nflip++;
+            continue;
+        }
+        if (e->f.deleted || scan_find(sr, e->f.name) || ignored(t, e->f.name))
             continue;
         if (scan_absence_is_deletion(sr, e->f.name)) {
             /* Listed by a complete read of its directory, with .stfolder
@@ -981,6 +1094,16 @@ static const char *rescan_finish(tw *t)
         missing++;
     }
     free(gone);
+    for (size_t i = 0; i < nflip; i++) {
+        db_entry *e = db_find(&t->d, flip[i]);
+        if (e)
+            set_invalid(t, flip[i], !e->f.invalid);
+        free(flip[i]);
+    }
+    free(flip);
+    if (sr->bad_names)
+        t->log("scan: %ld name(s) here have a byte that the character set %s does not define; not synchronised",
+               sr->bad_names, names_charset());
     /* What an unread directory holds is not known either. */
     t->stats.unchecked += sr->failed_dirs;
     t->log("scan: %lu item(s) listed, %ld director%s not read completely, %ld deleted here, %ld not verified",
@@ -997,6 +1120,19 @@ static const char *rescan_finish(tw *t)
     long deferred = rs->deferred;
     rs->deferred = 0;
     rescan_drop(t);
+    if (t->ign_reload) {
+        /* The patterns changed: what the peer has under names ignored
+         * until now is decided again (the rest at the next connection). */
+        t->ign_reload = 0;
+        if (t->attached && t->peer_complete)
+            for (size_t i = 0; i < t->peer.n; i++) {
+                if (t->peer.e[i].status != PS_IGNORED)
+                    continue;
+                const char *r = evaluate(t, &t->peer.e[i]);
+                if (r)
+                    return r;
+            }
+    }
     if (deferred > 0) {
         t->log("tw: %ld entr%s of the peer arrived during the scan; decided now", deferred,
                deferred == 1 ? "y" : "ies");
@@ -1024,8 +1160,10 @@ static const char *rescan_step(tw *t, net_ms until)
         rs->started = net_now();
         rs->slices = 0;
         rs->relisted = 0;
+        load_ignores(t);
         if (!(rs->run = scan_begin(t->root, sr)))
             return rescan_fail(t);
+        scan_set_filter(rs->run, scan_filter, t);
         rs->phase = RS_LIST;
     }
     rs->slices++;
@@ -1046,6 +1184,7 @@ static const char *rescan_step(tw *t, net_ms until)
                     rs->relisted = 1;
                     if (!(rs->run = scan_begin(t->root, sr)))
                         return rescan_fail(t);
+                    scan_set_filter(rs->run, scan_filter, t);
                     break;
                 }
             }
@@ -1070,6 +1209,14 @@ static const char *rescan_step(tw *t, net_ms until)
             }
             const scan_item *it = &sr->items[rs->i];
             char why[300];
+            if (it->hidden) {
+                /* An ignored directory, read for names not ignored in it. */
+                db_entry *e = db_find(&t->d, it->name);
+                if (e && !e->f.deleted && !e->f.invalid)
+                    set_invalid(t, it->name, 1);
+                rs->i++;
+                break;
+            }
             if (it->kind == SCAN_OTHER) {
                 note_in(&rs->present, &rs->npresent, it->name);
                 t->log("scan: \"%s\": symbolic link or special entry; not synchronised", it->name);
@@ -1243,6 +1390,11 @@ const char *tw_prepare_begin(tw *t)
         }
     }
     load_peer(t);
+    load_ignores(t);
+    t->ign_reload = 0;
+    if (t->type != TW_SEND_RECEIVE)
+        t->log("tw: the folder is %s", t->type == TW_SEND_ONLY ? "send-only: the peer's changes are not taken"
+                                                               : "receive-only: changes made here are not offered");
     if (first && ensure_marker(t) != 0) {
         t->log("tw: cannot create %s in %s", SCAN_MARKER, t->root);
         return "FOLDER_UNAVAILABLE";
@@ -1465,8 +1617,24 @@ static const char *evaluate(tw *t, db_entry *p)
                                                                : DISK_AS_RECORDED;
     else
         disk = is_present(t, R->name) ? DISK_DIFFERENT : DISK_MISSING;
+    if (ignored(t, R->name)) {
+        if (p->status != PS_IGNORED) {
+            t->stats.ignored++;
+            t->log("tw: \"%s\" matches .stignore; not taken", R->name);
+        }
+        p->status = PS_IGNORED;
+        return NULL;
+    }
     decision d = decide(L ? &L->f : NULL, disk, R);
     p->status = PS_OPEN;
+    if (t->type == TW_SEND_ONLY
+        && (d.action == ACT_DOWNLOAD || d.action == ACT_DELETE || d.action == ACT_CONFLICT_DOWNLOAD
+            || d.action == ACT_CONFLICT_DELETE)) {
+        t->stats.not_taken++;
+        p->status = PS_NOT_TAKEN;
+        t->log("tw: \"%s\": %s (row %d); not taken: the folder is send-only", R->name, d.why, d.row);
+        return NULL;
+    }
     switch (d.action) {
     case ACT_NOTHING:
         if (d.row != 1)
@@ -1565,6 +1733,10 @@ const char *tw_peer_own(tw *t, int listed, uint64_t index_id, int64_t max_sequen
         db_entry *p = &t->peer.e[i];
         char w[300];
         p->status = PS_OPEN;
+        if (ignored(t, p->f.name)) {
+            p->status = PS_IGNORED;
+            continue;
+        }
         if ((p->f.type == BEP_FILE || p->f.type == BEP_DIRECTORY) && !p->f.invalid
             && store_accept(t->st, p->f.name, p->f.type == BEP_DIRECTORY, w, sizeof w) != 0) {
             block(t, p, "not taken", w);
@@ -1598,6 +1770,15 @@ const char *tw_offer(tw *t, const bep_file *fi)
     if (r.sequence > t->peer.sequence)
         t->peer.sequence = r.sequence;
     char w[300];
+    if (ignored(t, r.name)) {
+        if (p->status != PS_IGNORED) {
+            t->stats.ignored++;
+            t->log("tw: \"%s\" matches .stignore; not taken", r.name);
+        }
+        p->status = PS_IGNORED;
+        finfo_free(&r);
+        return NULL;
+    }
     if ((r.type == BEP_FILE || r.type == BEP_DIRECTORY) && !r.invalid
         && store_accept(t->st, r.name, r.type == BEP_DIRECTORY, w, sizeof w) != 0) {
         t->stats.rejected++;
@@ -2235,23 +2416,23 @@ int tw_settled(const tw *t)
         return 0;
     for (size_t i = 0; i < t->d.n; i++) {
         const db_entry *e = &t->d.e[i];
-        if (e->status == TS_HELD || e->status == TS_UNKNOWN)
-            continue;
+        if (e->status == TS_HELD || e->status == TS_UNKNOWN || e->f.invalid)
+            continue; /* invalid: ignored here, or a change of a receive-only folder, not offered */
         db_entry *p = db_find((db *)&t->peer, e->f.name);
         if (!p) {
             if (e->f.deleted)
                 continue;
             return 0; /* the peer does not have it yet */
         }
-        if (p->status == PS_BLOCKED)
+        if (peer_settled(p->status))
             continue;
         if (vv_compare(&p->f.version, &e->f.version) != VV_EQUAL)
             return 0;
     }
     for (size_t i = 0; i < t->peer.n; i++) {
         const db_entry *p = &t->peer.e[i];
-        if (p->status == PS_BLOCKED || db_find((db *)&t->d, p->f.name))
-            continue; /* blocked, or compared above */
+        if (peer_settled(p->status) || db_find((db *)&t->d, p->f.name))
+            continue; /* blocked, ignored, not taken, or compared above */
         if (!p->f.deleted && !p->f.invalid)
             return 0;
     }

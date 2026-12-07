@@ -33,9 +33,19 @@ public pool and takes sessions through it, announces where it can be
 reached to global discovery and on the local network, and finds devices
 without a typed address through both, connecting directly or through
 their relays (Relay Protocol v1, `src/relay.h`). Each can be switched
-off in the configuration. Not there yet: IPv6, QUIC, UPnP port mapping,
-a folder shared with several devices, names outside ASCII (they are
-rejected).
+off in the configuration; IPv6, QUIC and UPnP port mapping as well. Not
+there yet: a folder shared with several devices.
+
+Folder kinds, old versions and ignore patterns (0.4): `type send-only`
+or `receive-only` in a folder's configuration (`src/tw.h`: a send-only
+folder does not take the peer's changes; a receive-only one announces its
+own changes as invalid, as Syncthing does); `versions N` keeps the last N
+versions of a file that the peer's change replaces or deletes in
+`.stversions` (`src/store.h`); `.stignore` at the folder's root
+(`src/ignore.h`). Names in the index are UTF-8 and become the system's
+8-bit set (ENV:CHARSET) only when a path is made (`src/names.h`;
+`charset NAME` in the configuration overrides it).
+`scripts/v04-host-test.sh` checks the four against Syncthing on the host.
 
 `scripts/reach-host-test.sh` checks all of this on the host with
 unmodified Syncthing devices and Syncthing's own relay and discovery

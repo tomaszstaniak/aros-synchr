@@ -431,7 +431,7 @@ int session_run(const session_config *cfg, const tls_identity *id, const char **
             cfg->log("sync: two-way, state file %s, folder %s", spath, cfg->dest);
             tw_config tc = { cfg->folder_id, cfg->dest, spath, cfg->peer_id, s.my_id, s.store, cfg->log, cfg->ui,
                              fetch_send, &s, cfg->rescan_seconds, TW_HASH_AUTO,
-                             0, NULL, 0, NULL };
+                             0, NULL, 0, NULL, 0 };
             const char *pr;
             if (!(s.tw = tw_new(&tc))) {
                 *result = "OUT_OF_MEMORY";

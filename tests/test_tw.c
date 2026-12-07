@@ -159,7 +159,7 @@ static tw *open_engine(const char **prep)
         exit(2);
     }
     tw_config c = { "tw-test", root, state, peer_id, my_id, st, tlog, NULL, fake_send, NULL, rescan_seconds,
-                    hash_policy, slice_ms, NULL, 0, NULL };
+                    hash_policy, slice_ms, NULL, 0, NULL, 0 };
     tw *t = tw_new(&c);
     tw_attach(t);
     *prep = tw_prepare(t);

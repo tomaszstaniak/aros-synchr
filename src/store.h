@@ -1,7 +1,9 @@
 /* Writing received files under one destination directory.
  *
  * Names come from the peer and are untrusted. A name is accepted only if it
- * stays inside the destination, uses a conservative character set, and does
+ * stays inside the destination, every character has a place in the
+ * system's character set (names.h), it is not one of Syncthing's own
+ * (.stfolder, .stversions, .stignore at the root), and it does
  * not collide with another accepted name under case-insensitive comparison
  * (AROS file systems ignore case), and existing symbolic links in the path
  * are refused. A file is written to a temporary name in its own directory
@@ -26,6 +28,17 @@ typedef struct store store;
 typedef struct store_file store_file;
 
 store *store_open(const char *root, char *why, size_t why_len);
+
+/* Old versions: a file that the peer's version replaces, or that the
+ * peer's deletion removes, is moved to .stversions at the root, in the
+ * same directories, as name~YYYYMMDD-HHMMSS.ext (Syncthing's simple file
+ * versioning); the newest `keep` of each file stay, older ones are
+ * deleted. 0 (the default): deleted at once. If a version cannot be kept
+ * (name too long for the file system, no space), the file is deleted as
+ * before and why says so. Conflict copies are not versions. */
+#define STORE_VERSIONS_DIR ".stversions"
+#define STORE_VERSION_TAG 16 /* "~YYYYMMDD-HHMMSS" */
+void store_set_versions(store *s, int keep);
 void store_close(store *s);
 
 /* Validates a peer-supplied name (Syncthing form: '/'-separated, relative)

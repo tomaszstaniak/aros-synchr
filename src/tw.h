@@ -53,7 +53,16 @@ typedef struct {
     /* Bytes queued on the connection and not yet sent: our index goes
      * out in batches while this is small. NULL: all at once. */
     size_t (*pending)(void *ctx);
+    /* TW_SEND_RECEIVE (0), TW_SEND_ONLY: the peer's changes are not taken
+     * (kept as they are and reported), TW_RECEIVE_ONLY: changes made here
+     * are recorded but announced as invalid, so the peer leaves them out;
+     * a newer version from the peer replaces them, ours kept as a
+     * conflict copy. Names that match .stignore at the root are neither
+     * sent nor taken. */
+    int folder_type;
 } tw_config;
+
+enum { TW_SEND_RECEIVE = 0, TW_SEND_ONLY, TW_RECEIVE_ONLY };
 
 enum { TW_HASH_AUTO = 0, TW_HASH_ALWAYS, TW_HASH_TRUST };
 
@@ -65,6 +74,7 @@ typedef struct {
     long downloaded, dirs_made, recorded, adopted;     /* from the peer */
     long served_blocks, refused_requests;              /* requests of the peer */
     long held, unsupported, rejected, failed;
+    long ignored, not_taken; /* the peer's entries: matching .stignore; not taken by a send-only folder */
     long announced, state_saves, state_failures;
     long unchecked; /* at the last scan: entries whose content could not be verified */
     long long bytes_in, bytes_out;

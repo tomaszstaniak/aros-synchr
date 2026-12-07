@@ -137,7 +137,7 @@ folder multi-silent
   with silent
 CONF
 
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 same() { [ "$(list "$(ldir $1)")" = "$(list "$(pdir $1)")" ]; }
 converge() { # NAME SECONDS FOLDER...
     local name=$1 secs=$2 f ok

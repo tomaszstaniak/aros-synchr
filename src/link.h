@@ -47,6 +47,8 @@ typedef struct {
     const char *id;   /* folder ID */
     const char *path; /* the folder on disk */
     long rescan_seconds;
+    int type;         /* TW_SEND_RECEIVE ... (tw.h) */
+    int versions;     /* old versions kept per file (store.h) */
 } link_folder;
 
 typedef struct {

@@ -207,7 +207,7 @@ verify)
         [ -f "$m" ] || { bad "no $1"; return; }
         local want have
         have=$(grep -E '^[0-9a-f]{64}  ' "$m" | sed 's#  \./#  #' | LC_ALL=C sort)
-        want=$(cd "$f" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' | sed 's#^\./##' | LC_ALL=C sort | while read -r n; do printf '%s  %s\n' "$(shasum -a 256 "$n" | cut -c1-64)" "$n"; done | LC_ALL=C sort)
+        want=$(cd "$f" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' | sed 's#^\./##' | LC_ALL=C sort | while read -r n; do printf '%s  %s\n' "$(shasum -a 256 "$n" | cut -c1-64)" "$n"; done | LC_ALL=C sort)
         [ "$have" = "$want" ] || { bad "$1 differs from $2"; diff <(echo "$have") <(echo "$want") | head -8; }
         grep -q ' 0 unreadable$' "$m" || bad "$1: files not read"
     }

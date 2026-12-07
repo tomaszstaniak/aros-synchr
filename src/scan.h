@@ -6,7 +6,11 @@
  * deletion only under a directory read completely
  * (docs/backlog/two-way-sync.md, section 1).
  *
- * Skipped, never reported: .stfolder at the root, this client's temporary
+ * Names are turned into the index's form (UTF-8, names.h); an entry whose
+ * name has no such form is counted in bad_names and not listed.
+ *
+ * Skipped, never reported: .stfolder, .stversions and .stignore at the
+ * root, this client's temporary
  * and moved-aside files (.stpoc-*), Syncthing's temporary files
  * (.syncthing.*.tmp, ~syncthing~*.tmp). Symbolic links and other special
  * entries are listed as unsupported. */
@@ -25,6 +29,7 @@ typedef struct {
     enum scan_kind kind;
     int64_t size, mtime_s;
     int32_t mtime_ns;
+    int hidden; /* a directory read only for what it holds (scan_set_filter) */
 } scan_item;
 
 typedef struct {
@@ -35,6 +40,8 @@ typedef struct {
     char **leftovers; /* this client's .stpoc-<x>.tmp and .stpoc-<x>.old files */
     size_t nl, capl;
     long failed_dirs; /* directories that could not be read completely */
+    long bad_names;   /* entries whose name has no form in UTF-8 (a byte the system's set does not define) */
+    long ignored;     /* left out by the filter */
     int marker;       /* .stfolder is at the root */
 } scan_result;
 
@@ -48,6 +55,12 @@ int scan_folder(const char *root, scan_result *out);
 typedef struct scan_run scan_run;
 scan_run *scan_begin(const char *root, scan_result *out);
 int scan_step(scan_run *s, int entries);
+/* Asked for every entry before it is listed (name in the index's form):
+ * 0 list it, 1 leave it out (a directory is then not read), 2 for a
+ * directory: read what it holds, list it as hidden. Set before the first
+ * scan_step. */
+typedef int (*scan_filter_fn)(void *ctx, const char *name, int is_dir);
+void scan_set_filter(scan_run *s, scan_filter_fn fn, void *ctx);
 void scan_end(scan_run *s);
 /* The same facts for one name (after a download, or to recheck one). 0
  * with *it filled (it->name not set), 1 when nothing is there, -1 when it

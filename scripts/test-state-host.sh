@@ -53,7 +53,7 @@ check() { # description condition...
     local what=$1; shift
     if "$@"; then echo "PASS  $what"; else echo "FAIL  $what (requests=$req bytes=$bytes result=$result)"; fails=$((fails + 1)); fi
 }
-same_files() { diff <(cd "$SRC" && find . -type f ! -path './.stfolder*' -exec shasum -a 256 {} \; | sort -k2) \
+same_files() { diff <(cd "$SRC" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' -exec shasum -a 256 {} \; | sort -k2) \
                     <(cd "$DEST" && find . -type f -exec shasum -a 256 {} \; | sort -k2) > /dev/null; }
 eq() { [ "$1" = "$2" ]; }
 requested() { grep -c "fetch: \"$1\": " "$OUT/$2.log" || true; }

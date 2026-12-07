@@ -74,7 +74,7 @@ while [ "$(date +%s)" -lt "$end" ]; do
     sleep $((RANDOM % 3 + 1))
 done
 "$PEERCTL" scan > /dev/null 2>&1 || true
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 ok=0
 for _ in $(seq 1 240); do
     kill -0 "$EPID" 2> /dev/null || fail "the engine exited during the final wait"

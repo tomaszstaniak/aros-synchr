@@ -71,7 +71,7 @@ folder large-x
   rescan 30
 CONF
 export STPOC_CONTROL="$W/control" STPOC_DISCOVERY_PORT=21940
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 converge() {
     local t0=$(date +%s)
     for _ in $(seq 1 $(($2 / 5))); do

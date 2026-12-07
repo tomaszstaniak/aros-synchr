@@ -64,8 +64,8 @@ PEER=$("$PEERCTL" id)
 . "$ST_ROOT/scripts/tw-lib.sh"
 
 same() {
-    [ "$(cd "$LOCAL" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256)" = \
-      "$(cd "$ST_PEER_FOLDER_DIR" && find . -type f ! -path './.stfolder*' | LC_ALL=C sort | xargs shasum -a 256)" ]
+    [ "$(cd "$LOCAL" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256)" = \
+      "$(cd "$ST_PEER_FOLDER_DIR" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' | LC_ALL=C sort | xargs shasum -a 256)" ]
 }
 converge() { # NAME [SECONDS]: both folders hold the same files
     for _ in $(seq 1 $(( ${2:-40} * 2 ))); do

@@ -99,7 +99,7 @@ status_has() { # SECONDS PATTERN
     cat "$W/status.txt"
     fail "STATUS lacks $2"
 }
-list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
+list() { (cd "$1" && find . -type f ! -path './.stfolder*' ! -path './.stversions*' ! -name '.syncthing.*' ! -name '.stpoc-*' | LC_ALL=C sort | xargs shasum -a 256 2> /dev/null); }
 converge() { # NAME SECONDS
     for _ in $(seq 1 $(($2 * 2))); do
         kill -0 "$EPID" 2> /dev/null || fail "$1: the engine exited"

@@ -1,5 +1,7 @@
 #include "scan.h"
 
+#include "names.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,6 +117,8 @@ struct scan_run {
     size_t next;  /* the next item to look at for a directory to read */
     int started, open, early;
     char *rel;    /* the directory being read */
+    scan_filter_fn filter;
+    void *filter_ctx;
 #ifdef __AROS__
     BPTR lock;
     struct FileInfoBlock *fib;
@@ -127,6 +131,10 @@ struct scan_run {
 int scan_ignored_name(const char *name)
 {
     if (strcmp(name, SCAN_MARKER) == 0)
+        return 1;
+    /* Syncthing's own at the root (any case: AROS file systems ignore it). */
+    if ((prefix_ci(name, ".stversions") && (name[11] == 0 || name[11] == '/'))
+        || (prefix_ci(name, ".stignore") && name[9] == 0))
         return 1;
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
@@ -150,6 +158,34 @@ static char *join(const char *root, const char *rel)
     }
     p[o] = 0;
     return p;
+}
+
+/* root + a name of the index, in the disk's character set (names.h). */
+static char *djoin(const char *root, const char *rel)
+{
+    char *d = names_to_disk(rel);
+    if (!d)
+        return NULL;
+    char *p = join(root, d);
+    free(d);
+    return p;
+}
+
+/* Directory entry name (disk form) -> the index's form; NULL (counted)
+ * when a byte has no character in the system's set. */
+static char *entry_name(scan_result *r, const char *disk)
+{
+    char *n = names_from_disk(disk);
+    if (!n)
+        r->bad_names++;
+    return n;
+}
+
+/* 0 keep, 1 leave out (a directory is not read), 2 a directory that is
+ * left out itself but read (hidden). */
+static int filtered(scan_run *s, const char *name, enum scan_kind k)
+{
+    return s->filter ? s->filter(s->filter_ctx, name, k == SCAN_DIR) : 0;
 }
 
 static char *child(const char *rel, const char *name)
@@ -206,6 +242,7 @@ static int add_item(scan_result *r, char *name, enum scan_kind k, int64_t size, 
     it->size = size;
     it->mtime_s = s;
     it->mtime_ns = ns;
+    it->hidden = 0;
     return 0;
 }
 
@@ -249,7 +286,7 @@ static enum scan_kind fib_kind(LONG t)
  * found are appended to the item list and read later. */
 static int dir_open(scan_run *s, const char *rel)
 {
-    char *path = join(s->root, rel);
+    char *path = djoin(s->root, rel);
     if (!path)
         return -1;
     s->lock = Lock((CONST_STRPTR)path, SHARED_LOCK);
@@ -278,7 +315,11 @@ static int dir_entry(scan_run *s, const char *rel)
             s->early = 1;
         return 0;
     }
-    char *name = child(rel, (const char *)fib->fib_FileName);
+    char *en = entry_name(r, (const char *)fib->fib_FileName);
+    if (!en)
+        return 1; /* not representable: never synchronised */
+    char *name = child(rel, en);
+    free(en);
     if (!name) {
         s->early = 1;
         return 0;
@@ -294,10 +335,20 @@ static int dir_entry(scan_run *s, const char *rel)
     int32_t ns;
     ds_time(&fib->fib_Date, &sec, &ns);
     enum scan_kind k = fib_kind(fib->fib_DirEntryType);
+    int fl = filtered(s, name, k);
+    if (fl == 1 || (fl == 2 && k != SCAN_DIR)) {
+        r->ignored++;
+        free(name);
+        return 1;
+    }
     if (add_item(r, name, k, k == SCAN_FILE ? (int64_t)(ULONG)fib->fib_Size : 0, sec, ns) != 0) {
         free(name);
         s->early = 1;
         return 0;
+    }
+    if (fl == 2) {
+        r->items[r->n - 1].hidden = 1;
+        r->ignored++;
     }
     return 1;
 }
@@ -314,7 +365,7 @@ static void dir_close(scan_run *s)
 
 int scan_one(const char *root, const char *name, scan_item *it)
 {
-    char *path = join(root, name);
+    char *path = djoin(root, name);
     if (!path)
         return -1;
     BPTR l = Lock((CONST_STRPTR)path, SHARED_LOCK);
@@ -349,7 +400,7 @@ static int stat_item(const char *path, scan_item *it)
 
 static int dir_open(scan_run *s, const char *rel)
 {
-    s->path = join(s->root, rel);
+    s->path = djoin(s->root, rel);
     if (!s->path)
         return -1;
     s->d = opendir(s->path);
@@ -370,7 +421,11 @@ static int dir_entry(scan_run *s, const char *rel)
         return 0;
     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
         return 1;
-    char *name = child(rel, de->d_name);
+    char *en = entry_name(r, de->d_name);
+    if (!en)
+        return 1; /* not representable: never synchronised */
+    char *name = child(rel, en);
+    free(en);
     if (!name) {
         s->early = 1;
         return 0;
@@ -393,10 +448,20 @@ static int dir_entry(scan_run *s, const char *rel)
         return 1;
     }
     free(full);
+    int fl = filtered(s, name, it.kind);
+    if (fl == 1 || (fl == 2 && it.kind != SCAN_DIR)) {
+        r->ignored++;
+        free(name);
+        return 1;
+    }
     if (add_item(r, name, it.kind, it.size, it.mtime_s, it.mtime_ns) != 0) {
         free(name);
         s->early = 1;
         return 0;
+    }
+    if (fl == 2) {
+        r->items[r->n - 1].hidden = 1;
+        r->ignored++;
     }
     return 1;
 }
@@ -412,7 +477,7 @@ static void dir_close(scan_run *s)
 
 int scan_one(const char *root, const char *name, scan_item *it)
 {
-    char *path = join(root, name);
+    char *path = djoin(root, name);
     if (!path)
         return -1;
     struct stat st;
@@ -425,7 +490,7 @@ int scan_one(const char *root, const char *name, scan_item *it)
 
 int scan_mtime_utc(const char *root, const char *name, int64_t *s, int32_t *ns)
 {
-    char *path = join(root, name);
+    char *path = djoin(root, name);
     struct stat st;
     int rc = path && stat(path, &st) == 0 ? 0 : -1;
     free(path);
@@ -458,6 +523,12 @@ scan_run *scan_begin(const char *root, scan_result *r)
         return NULL;
     }
     return s;
+}
+
+void scan_set_filter(scan_run *s, scan_filter_fn fn, void *ctx)
+{
+    s->filter = fn;
+    s->filter_ctx = ctx;
 }
 
 void scan_end(scan_run *s)

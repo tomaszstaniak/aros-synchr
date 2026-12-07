@@ -260,6 +260,7 @@ static const char *folder_begin(peerlink *l, struct lfolder *f, size_t index, co
         *skip = "BAD_DESTINATION";
         return NULL;
     }
+    store_set_versions(f->st, f->cfg->versions);
     if (!l->cfg.identity_dir
         || state_path(l->cfg.identity_dir, f->cfg->id, f->state_path, sizeof f->state_path) != 0) {
         folder_drop(f);
@@ -268,7 +269,7 @@ static const char *folder_begin(peerlink *l, struct lfolder *f, size_t index, co
     l->cfg.log("sync: two-way, state file %s, folder %s", f->state_path, f->cfg->path);
     tw_config tc = { f->cfg->id, f->cfg->path, f->state_path, l->cfg.peer_id, l->my_id, f->st, l->cfg.log, l->cfg.ui,
                      send_message, l, f->cfg->rescan_seconds, TW_HASH_AUTO, SCAN_SLICE_MS, NULL,
-                     (int32_t)((index + 1) << 24), link_unsent };
+                     (int32_t)((index + 1) << 24), link_unsent, f->cfg->type };
     if (!(f->tw = tw_new(&tc))) {
         folder_drop(f);
         return "OUT_OF_MEMORY";
@@ -892,7 +893,11 @@ static const char *on_hello(peerlink *l)
             { peer, "", peer_max, peer_index_id },
             { l->my_id, l->cfg.device_name, my_max, my_index_id },
         };
-        bep_encode_cluster_config(&body, f->cfg->id, "", BEP_FOLDER_SEND_RECEIVE, devs, 2);
+        bep_encode_cluster_config(&body, f->cfg->id, "",
+                                  f->cfg->type == TW_SEND_ONLY      ? BEP_FOLDER_SEND_ONLY
+                                  : f->cfg->type == TW_RECEIVE_ONLY ? BEP_FOLDER_RECEIVE_ONLY
+                                                                    : BEP_FOLDER_SEND_RECEIVE,
+                                  devs, 2);
         scope(l, f);
         l->cfg.log("bep: sent ClusterConfig (folder \"%s\", send & receive, index_id %016llx, max_sequence "
                    "%lld); our index follows the peer's ClusterConfig",

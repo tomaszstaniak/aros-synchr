@@ -350,8 +350,8 @@ int main(int argc, char **argv)
               fetch_result(f) ? fetch_result(f) : "?");
         pb_writer_free(&del);
         pb_writer pl;
-        fileinfo(&pl, "za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87.txt", "polish name", 1);
-        CHECK(offer(f, &pl) == NULL, "offer non-ASCII");
+        fileinfo(&pl, "vol:name.txt", "a name with a colon", 1);
+        CHECK(offer(f, &pl) == NULL, "offer a name with a colon");
         const char *r = fetch_result(f);
         CHECK(r && strcmp(r, "PARTIAL") == 0, "rejected name gives %s", r ? r : "success");
         pb_writer_free(&pl);

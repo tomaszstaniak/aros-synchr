@@ -28,11 +28,12 @@ cc $CFLAGS "$T/test_conf.c" "$S/conf.c" "$S/ip6.c" "$S/devid.c" -o "$OUT/test_co
 cc $CFLAGS "$T/test_disco.c" "$S/disco.c" "$S/net.c" "$S/ip6.c" "$S/pb.c" -o "$OUT/test_disco"
 cc $CFLAGS -D_POSIX_C_SOURCE=200809L -I"$HOST_OPENSSL/include" "$T/test_relay.c" "$S/relay.c" "$S/https.c" \
     "$S/tls.c" "$S/net.c" "$S/ip6.c" "$S/devid.c" -L"$HOST_OPENSSL/lib" -lssl -lcrypto -o "$OUT/test_relay"
-cc $CFLAGS -D_POSIX_C_SOURCE=200809L -DSTORE_TEST_HOOKS "$T/test_store.c" "$S/store.c" -o "$OUT/test_store"
+cc $CFLAGS -D_POSIX_C_SOURCE=200809L "$T/test_names.c" "$S/names.c" "$S/ignore.c" -o "$OUT/test_names"
+cc $CFLAGS -D_POSIX_C_SOURCE=200809L -DSTORE_TEST_HOOKS "$T/test_store.c" "$S/store.c" "$S/names.c" -o "$OUT/test_store"
 cc $CFLAGS -D_POSIX_C_SOURCE=200809L -I"$HOST_OPENSSL/include" "$T/test_state.c" "$S/state.c" "$S/stfile.c" "$S/pb.c" \
     "$S/devid.c" -L"$HOST_OPENSSL/lib" -lcrypto -o "$OUT/test_state"
 cc $CFLAGS -D_POSIX_C_SOURCE=200809L -DFETCH_TEST_HOOKS -I"$HOST_OPENSSL/include" "$T/test_fetch.c" "$S/fetch.c" "$S/state.c" "$S/stfile.c" \
-    "$S/store.c" "$S/bep.c" "$S/pb.c" "$S/devid.c" "$S/tls.c" "$S/net.c" "$S/ip6.c" "$S/prof.c" \
+    "$S/store.c" "$S/names.c" "$S/bep.c" "$S/pb.c" "$S/devid.c" "$S/tls.c" "$S/net.c" "$S/ip6.c" "$S/prof.c" \
     -L"$HOST_OPENSSL/lib" -lssl -lcrypto -o "$OUT/test_fetch"
 cc $CFLAGS -D_DEFAULT_SOURCE -I"$HOST_OPENSSL/include" "$T/test_vv.c" "$S/vv.c" "$S/finfo.c" "$S/pb.c" \
     "$S/devid.c" -L"$HOST_OPENSSL/lib" -lcrypto -o "$OUT/test_vv"
@@ -41,11 +42,11 @@ cc $CFLAGS -D_POSIX_C_SOURCE=200809L -I"$HOST_OPENSSL/include" "$T/test_decide.c
 cc $CFLAGS -D_POSIX_C_SOURCE=200809L -I"$HOST_OPENSSL/include" "$T/test_db.c" "$S/db.c" "$S/stfile.c" "$S/vv.c" \
     "$S/finfo.c" "$S/pb.c" "$S/devid.c" -L"$HOST_OPENSSL/lib" -lcrypto -o "$OUT/test_db"
 cc $CFLAGS -D_POSIX_C_SOURCE=200809L -DTW_TEST_HOOKS -I"$HOST_OPENSSL/include" "$T/test_tw.c" "$S/tw.c" "$S/db.c" \
-    "$S/stfile.c" "$S/state.c" "$S/scan.c" "$S/store.c" "$S/decide.c" "$S/vv.c" "$S/finfo.c" "$S/bep.c" "$S/pb.c" \
+    "$S/stfile.c" "$S/state.c" "$S/scan.c" "$S/store.c" "$S/names.c" "$S/ignore.c" "$S/decide.c" "$S/vv.c" "$S/finfo.c" "$S/bep.c" "$S/pb.c" \
     "$S/devid.c" "$S/net.c" "$S/ip6.c" "$S/tls.c" -L"$HOST_OPENSSL/lib" -lssl -lcrypto -o "$OUT/test_tw"
 
 fail=0
-for t in test_devid test_idxprog test_lz4blk test_bep test_ip6 test_stun test_conf test_disco test_relay; do
+for t in test_names test_devid test_idxprog test_lz4blk test_bep test_ip6 test_stun test_conf test_disco test_relay; do
     "$OUT/$t" || fail=1
 done
 "$OUT/test_store" "$OUT" || fail=1

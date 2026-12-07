@@ -37,6 +37,7 @@ void conf_free(conf *c)
     free(c->name);
     free(c->discovery_server);
     free(c->relay);
+    free(c->charset);
     memset(c, 0, sizeof *c);
 }
 
@@ -241,6 +242,7 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
             memset(&np[c->nfolders], 0, sizeof *np);
             np[c->nfolders].line = line;
             nf[c->nfolders].rescan_seconds = CONF_RESCAN_DEFAULT;
+            nf[c->nfolders].versions = CONF_VERSIONS_DEFAULT;
             if (!(nf[c->nfolders].id = dup(v)))
                 FAIL("out of memory");
             c->nfolders++;
@@ -286,6 +288,11 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
                 FAIL("line %d: discovery-server is one https:// address", line);
             if (!(c->discovery_server = dup(v)))
                 FAIL("out of memory");
+        } else if (in == TOP && strcmp(key, "charset") == 0) {
+            if (c->charset)
+                FAIL("line %d: charset is given twice", line);
+            if (!(c->charset = dup(v)))
+                FAIL("out of memory");
         } else if (in == TOP && strcmp(key, "relay") == 0) {
             if (c->relay || strncmp(v, "relay://", 8) != 0 || has_space(v))
                 FAIL("line %d: relay is one relay:// address", line);
@@ -330,6 +337,20 @@ int conf_parse(const char *text, conf *c, char *why, size_t n)
             if (*end || s < 1 || s > 86400)
                 FAIL("line %d: rescan is a number of seconds from 1 to 86400", line);
             c->folders[c->nfolders - 1].rescan_seconds = s;
+        } else if (in == FOLDER && strcmp(key, "type") == 0) {
+            int t = strcmp(v, "send-receive") == 0 ? CONF_SEND_RECEIVE
+                    : strcmp(v, "send-only") == 0  ? CONF_SEND_ONLY
+                    : strcmp(v, "receive-only") == 0 ? CONF_RECEIVE_ONLY
+                                                     : -1;
+            if (t < 0)
+                FAIL("line %d: type is send-receive, send-only or receive-only", line);
+            c->folders[c->nfolders - 1].type = t;
+        } else if (in == FOLDER && strcmp(key, "versions") == 0) {
+            char *end;
+            long n = strtol(v, &end, 10);
+            if (*end || n < 0 || n > 100)
+                FAIL("line %d: versions is the number of old versions kept per file, 0 to 100", line);
+            c->folders[c->nfolders - 1].versions = (int)n;
         } else {
             FAIL("line %d: \"%s\" is not known here", line, key);
         }
@@ -480,6 +501,8 @@ int conf_save(const char *path, const conf *c, char *why, size_t why_len)
         fprintf(f, "discovery-server %s\n", c->discovery_server);
     if (c->relay)
         fprintf(f, "relay %s\n", c->relay);
+    if (c->charset)
+        fprintf(f, "charset %s\n", c->charset);
     for (size_t i = 0; i < c->nignored; i++) {
         char id[DEVID_TEXT_SIZE];
         devid_format(c->ignored[i], id);
@@ -497,9 +520,11 @@ int conf_save(const char *path, const conf *c, char *why, size_t why_len)
         for (size_t k = 0; k < c->devices[i].nignored_folders; k++)
             fprintf(f, "  ignore-folder %s\n", c->devices[i].ignored_folders[k]);
     }
+    static const char *const types[] = { "send-receive", "send-only", "receive-only" };
     for (size_t i = 0; i < c->nfolders; i++)
-        fprintf(f, "\nfolder %s\n  path %s\n  with %s\n  rescan %ld\n", c->folders[i].id, c->folders[i].path,
-                c->devices[c->folders[i].device].name, c->folders[i].rescan_seconds);
+        fprintf(f, "\nfolder %s\n  path %s\n  with %s\n  rescan %ld\n  type %s\n  versions %d\n", c->folders[i].id,
+                c->folders[i].path, c->devices[c->folders[i].device].name, c->folders[i].rescan_seconds,
+                types[c->folders[i].type], c->folders[i].versions);
     int bad = ferror(f);
     bad |= fclose(f) != 0;
     if (bad) {
