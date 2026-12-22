@@ -38,8 +38,10 @@ mkdir -p "$work/Synchr" "$dist"
 cp "$b/gui" "$work/Synchr/Synchr"
 cp "$b/stpoc" "$work/Synchr/SynchrEngine"
 python3 "$R/scripts/make-icons.py" "$work/icons" > /dev/null
-cp "$work/icons/Synchr.info" "$work/icons/ReadMe.info" "$work/Synchr/"
-cp "$work/icons/drawer.info" "$work/Synchr.info"
+cp "$work/icons/ReadMe.info" "$work/Synchr/"
+python3 "$R/scripts/mkicon.py" "$R/assets/icon/Synchr.png" "$R/assets/icon/Synchr-selected.png" "$work/Synchr/Synchr.info" --stack 65536
+python3 "$R/scripts/mkicon.py" "$R/assets/icon/drawer.png" "$R/assets/icon/drawer-selected.png" "$work/Synchr.info" --drawer 80,80,380,180
+cp "$R/assets/icon/gorilla/GPL-2.0.txt" "$work/Synchr/Gorilla-drawer-GPL-2.0.txt"
 rm -rf "$work/icons"
 sed -e "s/@VERSION@/$version/" -e "s/@TARGET@/$arch/" -e "s|@REQUIRES@|$requires|" "$R/packaging/ReadMe.txt" > "$work/Synchr/ReadMe.txt"
 cp "$R/LICENSE" "$work/Synchr/LICENSE.txt"

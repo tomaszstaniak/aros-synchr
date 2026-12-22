@@ -14,5 +14,9 @@ Built AROS programs link statically:
 - jitterentropy 3.7.0, used under the BSD-3-Clause option of its dual
   licence (BSD-3-Clause or GPL-2.0).
 
+The icon of the package's drawer is the drawer of Gorilla, the default icon set
+of AROS, with a small mark added; that picture is under the GNU General Public
+License 2.0 (assets/icon/gorilla/, Gorilla-drawer-GPL-2.0.txt in the package).
+
 aros-syncthing is an independent implementation of the Block Exchange
 Protocol. It is not affiliated with or endorsed by the Syncthing project.

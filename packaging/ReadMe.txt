@@ -184,6 +184,12 @@ Synchr is MIT-licensed (LICENSE.txt). SynchrEngine contains OpenSSL
 from Syncthing is under the Mozilla Public License 2.0. Details in
 NOTICE.txt.
 
+The icon of the Synchr drawer is the drawer of Gorilla, the default icon
+set of AROS (images/IconSets/Gorilla in
+https://github.com/aros-development-team/AROS), with a small mark added.
+That picture alone is under the GNU General Public License 2.0, in
+Gorilla-drawer-GPL-2.0.txt; both layers are in the source repository.
+
 
 Requirements
 
