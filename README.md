@@ -1,3 +1,5 @@
+<img src="assets/icon/Synchr-512.png" width="128" align="right" alt="Synchr icon">
+
 # Synchr
 
 Synchr keeps files on your AROS computer the same as on your other
